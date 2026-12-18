@@ -1,0 +1,20 @@
+# File generati
+__pycache__/
+*.pyc
+.pytest_cache/
+build/
+dist/
+*.exe
+*.log
+
+# Prove, copie vecchie e file personali (non vanno nel repository)
+strumenti_sviluppo/file_prova/
+old/
+backup/
+*.docx
+*.pdf
+*.png
+Icona.icns
+# ...ma le icone della grafica Pop fanno parte del programma
+!assets/icone/*.png
+!assets/icona_app.png
