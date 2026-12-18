@@ -300,15 +300,23 @@ class OrganizzatorePDF(tk.Frame):
         x, y = self._pos[id_]
         c.itemconfigure(f"bordo{id_}", image=self._img_card["sopra"])
         voce = self._voce(id_)
-        pulsanti = [("ruota", "↻", "Ruota")] if not voce.get("bianca") else []
-        pulsanti.append(("elimina", "✕", "Elimina"))
         bx = x + LARG_CARD - 18
-        for azione, glifo, _ in reversed(pulsanti):
+        for azione, glifo in reversed(self._pulsanti_azione(voce)):
             t = ("azioni", f"az_{azione}_{id_}")
             colore = pop.ROSSO if azione == "elimina" else pop.INCHIOSTRO
             c.create_oval(bx - 14, y + 6, bx + 14, y + 34, fill="#FFFFFF", outline=pop.INCHIOSTRO, width=2, tags=t)
             c.create_text(bx, y + 20, text=glifo, fill=colore, font=("Segoe UI Symbol", 13, "bold"), tags=t)
             bx -= 34
+
+    def _pulsanti_azione(self, voce):
+        """(azione, simbolo) dei pulsanti che compaiono sopra una pagina."""
+        return ([] if voce.get("bianca") else [("ruota", "↻")]) + [("elimina", "✕")]
+
+    def _esegui_azione(self, tipo, id_):
+        if tipo == "ruota":
+            self.ruota(id_)
+        else:
+            self.elimina(id_)
 
     def _disegna_piu(self, indice):
         c = self.canvas
@@ -400,10 +408,7 @@ class OrganizzatorePDF(tk.Frame):
             self.inserisci_bianca(int(azione[4:]))
         else:
             _, tipo, id_ = azione.split("_")
-            if tipo == "ruota":
-                self.ruota(int(id_))
-            else:
-                self.elimina(int(id_))
+            self._esegui_azione(tipo, int(id_))
 
     def _rotella(self, event):
         if self._mac:

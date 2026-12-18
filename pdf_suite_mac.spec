@@ -5,7 +5,7 @@
 import os
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules, collect_dynamic_libs
 
-VERSIONE = "6.4.1"
+VERSIONE = "6.5"
 
 datas = [('tessdata', 'tessdata'), ('assets', 'assets'),
          ('LICENSE', '.'), ('THIRD_PARTY_LICENSES.txt', '.')]   # licenze mostrate in Informazioni
@@ -16,7 +16,8 @@ datas += collect_data_files('docx')
 
 hiddenimports = ['customtkinter', 'pdf2docx', 'pymupdf', 'docx', 'PIL', 'PIL.ImageTk', 'tkinterdnd2', 'pop_stile', 'lingua', 'traduzioni_en',
                  'pdf_traduci', 'lingue_traduzione', 'ctranslate2', 'sentencepiece',
-                 'pdf_office', 'pptx', 'openpyxl', 'fontTools.ttLib']
+                 'pdf_office', 'pptx', 'openpyxl', 'fontTools.ttLib',
+                 'pdf_scansiona', 'pdf_scansiona_ui', 'cv2']
 hiddenimports += collect_submodules('customtkinter')
 hiddenimports += collect_submodules('pdf2docx')
 hiddenimports += collect_submodules('pptx')

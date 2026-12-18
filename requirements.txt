@@ -11,5 +11,7 @@ sentencepiece>=0.2   # Traduci PDF: divisione del testo per i modelli
 python-pptx>=1.0     # PDF in PowerPoint, PowerPoint in PDF (licenza MIT)
 openpyxl>=3.1        # PDF in Excel, Excel in PDF (licenza MIT)
 fonttools>=4.40      # Office in PDF: font senza legature (licenza MIT)
+opencv-python-headless>=4.8  # Scansiona PDF: ritaglio del foglio e QR (Apache 2.0)
+numpy>=1.26
 pyinstaller>=6.0     # solo per creare l'exe
 pytest>=8.0          # solo per i test automatici

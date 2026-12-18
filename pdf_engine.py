@@ -2283,9 +2283,13 @@ def rileva_rotazione(page, lingua, tessdata, progress_callback=None, valore=0.0,
 def rileva_inclinazione(page, limite=8.0):
     """Angolo (gradi, antiorario) per raddrizzare una scansione storta.
     Metodo del profilo orizzontale: le righe di testo dritte danno il profilo più 'a gradini'."""
-    import numpy as np
     pix = page.get_pixmap(dpi=72, colorspace=pymupdf.csGRAY, annots=False)
-    img = Image.frombytes("L", (pix.width, pix.height), pix.samples)
+    return inclinazione_immagine(Image.frombytes("L", (pix.width, pix.height), pix.samples), limite)
+
+
+def inclinazione_immagine(img, limite=8.0):
+    """Come rileva_inclinazione, per un'immagine in scala di grigi (circa 72 DPI)."""
+    import numpy as np
     inv = ImageOps.invert(img)
 
     def nitidezza(angolo):

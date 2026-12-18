@@ -13,7 +13,8 @@ import pdf_engine as pe  # noqa: E402
 from traduzioni_en import EN  # noqa: E402
 
 CARTELLA = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FILE_INTERFACCIA = ["pdf_suite.py", "pdf_editor.py", "pdf_organizza.py", "pdf_engine.py", "pdf_traduci.py", "pdf_office.py"]
+FILE_INTERFACCIA = ["pdf_suite.py", "pdf_editor.py", "pdf_organizza.py", "pdf_engine.py", "pdf_traduci.py", "pdf_office.py",
+                    "pdf_scansiona.py", "pdf_scansiona_ui.py"]
 
 
 @pytest.fixture
