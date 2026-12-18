@@ -1,0 +1,68 @@
+# Compila la versione per Mac di PDF Factory Studio su un Mac di GitHub e la rende scaricabile
+# (pagina "Actions" del repository -> ultima esecuzione -> sezione "Artifacts").
+name: Build Mac
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15         # Mac con processore Apple (M1/M2/M3/M4)
+            nome: Apple-Silicon
+          - runner: macos-15-intel   # Mac con processore Intel
+            nome: Intel
+    runs-on: ${{ matrix.runner }}
+    name: Mac ${{ matrix.nome }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Installa le librerie
+        run: |
+          python -m pip install --upgrade pip
+          if [ "${{ matrix.nome }}" = "Intel" ]; then
+            # Per i Mac Intel le ultime versioni di PyMuPDF e OpenCV non hanno pacchetti pronti:
+            # si usano le ultime che li hanno (funzionano da macOS 11 Big Sur in poi).
+            # SentencePiece: l'ultima con il pacchetto pronto per Intel e Python 3.12 è la 0.2.0.
+            pip install --only-binary=:all: "pymupdf==1.28.2" "opencv-python-headless==4.9.0.80" "numpy<2" "sentencepiece==0.2.0"
+          fi
+          pip install --prefer-binary -r requirements.txt
+
+      - name: Test automatici
+        run: python -m pytest -q tests
+
+      - name: Icona per Mac
+        run: python -c "from PIL import Image; Image.open('assets/icona_app.png').save('Icona.icns')"
+
+      - name: Compila l'app
+        run: python -m PyInstaller --noconfirm pdf_suite_mac.spec
+
+      - name: Prova di avvio
+        run: |
+          "dist/PDF Factory Studio.app/Contents/MacOS/PDF Factory Studio" &
+          PID=$!
+          sleep 15
+          if kill -0 $PID 2>/dev/null; then echo "L'app è partita"; kill $PID; else echo "L'app si è chiusa da sola"; exit 1; fi
+
+      - name: Crea il file .dmg
+        run: |
+          mkdir -p dmg
+          cp -R "dist/PDF Factory Studio.app" dmg/
+          ln -s /Applications dmg/Applicazioni
+          hdiutil create -volname "PDF Factory Studio" -srcfolder dmg -ov -format UDZO "PDF-Factory-Studio-Mac-${{ matrix.nome }}.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PDF-Factory-Studio-Mac-${{ matrix.nome }}
+          path: PDF-Factory-Studio-Mac-${{ matrix.nome }}.dmg
+          retention-days: 2

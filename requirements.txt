@@ -1,0 +1,15 @@
+# Librerie necessarie per avviare e compilare PDF Suite
+#   pip install -r requirements.txt
+customtkinter>=5.2
+pymupdf>=1.25
+python-docx>=1.1
+pdf2docx>=0.5.8
+pillow>=10.0
+tkinterdnd2>=0.4     # trascinamento dei file da Esplora File (facoltativo)
+ctranslate2>=4.5     # Traduci PDF: motore di traduzione offline (modelli Argos Translate)
+sentencepiece>=0.2   # Traduci PDF: divisione del testo per i modelli
+python-pptx>=1.0     # PDF in PowerPoint, PowerPoint in PDF (licenza MIT)
+openpyxl>=3.1        # PDF in Excel, Excel in PDF (licenza MIT)
+fonttools>=4.40      # Office in PDF: font senza legature (licenza MIT)
+pyinstaller>=6.0     # solo per creare l'exe
+pytest>=8.0          # solo per i test automatici
