@@ -24,6 +24,6 @@ def test_licenze_terze_parti():
 
 
 def test_spec_includono_le_licenze():
-    for spec in ("pdf_factory_studio_v6.4.spec", "pdf_suite_mac.spec"):
+    for spec in ("pdf_factory_studio_v6.5.spec", "pdf_suite_mac.spec"):
         testo = _leggi(spec)
         assert "'LICENSE'" in testo and "'THIRD_PARTY_LICENSES.txt'" in testo, spec

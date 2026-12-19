@@ -17,13 +17,15 @@ import lingua
 from lingua import tr
 
 NOME_APP = "PDF Factory Studio"
-VERSIONE_APP = "6.4.1"
+VERSIONE_APP = "6.5"
 AUTORE_APP = "Salvatore Messana"
 URL_CODICE_SORGENTE = "https://github.com/salvatoremessana1988-cmyk/pdf-factory-studio"
 import pdf_editor
 import pdf_organizza
 import pdf_traduci
 import pdf_office
+import pdf_scansiona
+import pdf_scansiona_ui
 import lingue_traduzione
 import pop_stile as pop
 
@@ -55,6 +57,7 @@ ICONE_POP = {
     "organizza": ("organize", pop.VIOLA),
     "dividi": ("split", pop.ARANCIO),
     "comprimi": ("compress", pop.LIME),
+    "scansiona": ("scanner", pop.GIALLO),
     "ocr": ("ocr", pop.CIANO),
     "traduci": ("translate", pop.VIOLA),
     "img_to_pdf": ("img2pdf", pop.GIALLO),
@@ -172,6 +175,14 @@ STRUMENTI = {
         "testo_tasto": "Seleziona PDF file", "tipo_file": FILETYPES_PDF, "multiplo": False,
         "nota": "Comprime solo le immagini: il testo resta selezionabile e ricercabile",
         "titolo_sidebar": "Comprimi PDF", "testo_azione": "Comprimi PDF ➔",
+    },
+    "scansiona": {
+        "nome": "Scansiona PDF", "badge": "NOVITÀ", "icona": "📠", "colore": "#F59E0B",
+        "desc": "Scansiona i documenti con il telefono o con lo scanner e salvali in un PDF, già ritagliati e dritti.",
+        "titolo": "Scansiona PDF",
+        "sottotitolo": "Trasforma i fogli di carta in un PDF con il telefono o con lo scanner.",
+        "titolo_sidebar": "Scansiona PDF", "testo_azione": "Crea PDF ➔",
+        "titolo_successo": "La scansione è ora un PDF!",
     },
     "ocr": {
         "nome": "OCR PDF", "badge": "RICERCABILE", "icona": "🔍", "colore": "#2563EB",
@@ -321,6 +332,14 @@ def _riepilogo_ocr(esito):
     return frase + "\n" + tr("Ora puoi cercare con {tasto} e selezionare il testo.", tasto=tasto)
 
 
+def _riepilogo_scansiona(esito):
+    """Frase per la schermata finale di Scansiona PDF."""
+    frase = tr("1 pagina nel PDF.") if esito["pagine"] == 1 else tr("{n} pagine nel PDF.", n=esito["pagine"])
+    if esito["ocr"]:
+        frase += "\n" + _riepilogo_ocr(esito["ocr"])
+    return frase
+
+
 def _dimensione_leggibile(byte):
     """1536 -> '1.5 KB', 2_500_000 -> '2.38 MB'."""
     if byte >= 1024 * 1024:
@@ -420,7 +439,7 @@ def crea_icona_strumento(emoji, colore, lato=46, raggio=10, dim_glifo=22, scala=
     return ctk.CTkImage(light_image=hd, dark_image=hd, size=(lato, lato))
 
 
-class PDFSuiteApp(_BaseApp):
+class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
     def __init__(self):
         super().__init__()
         self.title(NOME_APP + tr(" - Gestione & Conversione PDF con OCR"))
@@ -463,6 +482,8 @@ class PDFSuiteApp(_BaseApp):
         self._org_cache = {}            # miniature e misure delle pagine {percorso: dict}
         self._annulla_evento = threading.Event()
         self._coda_eventi = queue.Queue()
+        self._scan_info = STRUMENTI["scansiona"]
+        self._scan_azzera()             # pagine, telefono e scanner di "Scansiona PDF"
 
         self.protocol("WM_DELETE_WINDOW", self._alla_chiusura)
         pop.attiva_touchpad(self)   # scorrimento a due dita del touchpad (Tk 9)
@@ -504,7 +525,10 @@ class PDFSuiteApp(_BaseApp):
             return 0
 
     def _conferma_uscita_editor(self, chiusura=False):
-        """True se si può lasciare l'editor: chiede conferma quando ci sono modifiche non salvate."""
+        """True se si può lasciare l'editor: chiede conferma quando ci sono modifiche non salvate
+        (o pagine scansionate non ancora salvate)."""
+        if not self._scan_conferma_uscita(chiusura):
+            return False
         if not self._modifiche_non_salvate():
             return True
         domanda = (tr("Hai modifiche non salvate nel PDF. Vuoi chiudere l'app e perderle?") if chiusura
@@ -805,6 +829,7 @@ class PDFSuiteApp(_BaseApp):
         self.anteprime_cache = {}
         self.strumento_corrente = None
         self._reimposta_organizza()
+        self._scan_azzera()
 
         # Tutta la Home è disegnata su un'unica tela: lo scorrimento resta fluido (v6.1.1)
         contenitore = ctk.CTkFrame(self.main_container, fg_color="transparent")
@@ -839,12 +864,16 @@ class PDFSuiteApp(_BaseApp):
         self.file_selezionati = []
         self.anteprime_cache = {}
         self._reimposta_organizza()
+        self._scan_azzera()
         self.mostra_schermata_upload()
 
     # =========================================================================
     # 2. SCHERMATA UPLOAD (Tasto Rosso Gigante Stile iLovePDF)
     # =========================================================================
     def mostra_schermata_upload(self):
+        if self.strumento_corrente == "scansiona":
+            self._scan_mostra_caricamento()
+            return
         self.pulisci_schermo()
         self._schermata = "upload"
 
@@ -1073,6 +1102,9 @@ class PDFSuiteApp(_BaseApp):
     # 3. SCHERMATA WORKSPACE: ANTEPRIMA FILE + SIDEBAR OPZIONI (Stile iLovePDF)
     # =========================================================================
     def mostra_schermata_workspace(self):
+        if self.strumento_corrente == "scansiona":
+            self._scan_mostra_pagine()
+            return
         self.pulisci_schermo()
         self._schermata = "workspace"
 
@@ -1407,6 +1439,8 @@ class PDFSuiteApp(_BaseApp):
             self._opzioni_ruota(frame_options)
         elif self.strumento_corrente == "organizza":
             self._opzioni_organizza(frame_options)
+        elif self.strumento_corrente == "scansiona":
+            self._opzioni_scansiona(frame_options)
         elif self.strumento_corrente == "ocr":
             self._opzioni_ocr(frame_options)
         elif self.strumento_corrente == "traduci":
@@ -2233,6 +2267,9 @@ class PDFSuiteApp(_BaseApp):
         if self.strumento_corrente == "unisci" and len(self.file_selezionati) < 2:
             messagebox.showinfo(tr("Unisci PDF"), tr("Aggiungi almeno un altro PDF da unire."))
             return
+        if self.strumento_corrente == "scansiona":
+            self._scan_ferma_telefono()      # da qui in poi le pagine non cambiano più
+            self._scan_leggi_eventi()
         file_input = self._nome_originale(self.file_selezionati[0])
         base_name = os.path.splitext(os.path.basename(file_input))[0]
 
@@ -2258,6 +2295,8 @@ class PDFSuiteApp(_BaseApp):
                 params["raddrizza"] = bool(self.var_ocr_raddrizza.get())
                 params["colore"] = {"Bianco e nero": "bn", "Scala di grigi": "grigi"}.get(
                     self.var_ocr_colore.get(), "originale")
+            elif self.strumento_corrente == "scansiona":
+                params = self._scan_parametri()
             elif self.strumento_corrente == "traduci":
                 params["da"] = self._trad_da
                 params["a"] = self._trad_a
@@ -2353,6 +2392,13 @@ class PDFSuiteApp(_BaseApp):
             output_path = filedialog.asksaveasfilename(
                 title=tr("Salva PDF ricercabile"),
                 initialfile=f"{base_name}_ocr.pdf",
+                defaultextension=".pdf",
+                filetypes=[(tr("File PDF"), "*.pdf")]
+            )
+        elif self.strumento_corrente == "scansiona":
+            output_path = filedialog.asksaveasfilename(
+                title=tr("Salva PDF"),
+                initialfile=self._scan_nome_file(),
                 defaultextension=".pdf",
                 filetypes=[(tr("File PDF"), "*.pdf")]
             )
@@ -2542,6 +2588,8 @@ class PDFSuiteApp(_BaseApp):
                     self._in_elaborazione = False
                     if self.strumento_corrente == "modifica":
                         self._editor_file, self._editor_elementi = None, []
+                    elif self.strumento_corrente == "scansiona":
+                        self._scan_azzera()
                     self.risultato_output, self.messaggio_risultato = evento[1], evento[2]
                     self.after(200, self.mostra_schermata_successo)
                     return
@@ -2619,6 +2667,12 @@ class PDFSuiteApp(_BaseApp):
                                            raddrizza=params.get("raddrizza", True),
                                            colore=params.get("colore", "originale"), progress_callback=cb)
                 messaggio = _riepilogo_ocr(esito)
+
+            elif tool == "scansiona":
+                esito = pdf_scansiona.crea_pdf(params["pagine"], output_path, ritaglio=params["ritaglio"],
+                                               raddrizza=params["raddrizza"], colore=params["colore"],
+                                               lingue_ocr=params["lingue_ocr"], progress_callback=cb)
+                messaggio = _riepilogo_scansiona(esito)
 
             elif tool == "traduci":
                 esito = pdf_traduci.translate_pdf(files[0], output_path, da=params.get("da", "auto"),
@@ -2732,6 +2786,7 @@ class PDFSuiteApp(_BaseApp):
                         self._rimuovi_output_parziale(evento[1])
             except queue.Empty:
                 pass
+        self._scan_azzera()
         for cartella in self._cartelle_temporanee:
             shutil.rmtree(cartella, ignore_errors=True)
         self.destroy()
