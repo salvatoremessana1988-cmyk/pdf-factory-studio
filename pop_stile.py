@@ -6,10 +6,12 @@ Stile grafico "Pop" di PDF Factory Studio (dalla v6).
 Tavolozza, caratteri, icone disegnate e cornici con l'ombra piena sfalsata.
 Tutto l'aspetto dell'app passa da qui: le funzioni restano in pdf_suite.py.
 """
+import itertools
 import functools
 import os
 import sys
 import shutil
+import tkinter as tk
 
 import customtkinter as ctk
 from PIL import Image, ImageDraw
@@ -187,6 +189,30 @@ def tema_ctk():
     return os.path.join(cartella_risorse(), "pop_tema.json")
 
 
+_numero_comando = itertools.count(1)
+_register_di_tk = tk.Misc._register
+
+
+def _register_unico(self, func, subst=None, needcleanup=1):
+    """Tkinter dà ai comandi un nome fatto con l'indirizzo in memoria, che si riusa. Un pulsante che chiude la
+    sua stessa schermata poteva così cancellare il comando di un pulsante appena creato, e la schermata dopo
+    restava bloccata ("can't delete Tcl command"). Con un numero progressivo i nomi non si ripetono mai."""
+    def comando(*argomenti):
+        return func(*argomenti)
+    comando.__name__ = f"{getattr(func, '__name__', type(func).__name__)}_{next(_numero_comando)}"
+    return _register_di_tk(self, comando, subst, needcleanup)
+
+
+def _icona_dell_app(self):
+    """CustomTkinter mette la sua icona azzurra alle finestre secondarie: qui ci va quella dell'app."""
+    try:
+        if not self._iconbitmap_method_called:
+            self.iconbitmap(os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))),
+                                         "Icona.ico"))
+    except tk.TclError:
+        pass
+
+
 def applica_tema():
     """Da chiamare prima di creare la finestra: tema dei controlli e caratteri Pop."""
     try:
@@ -194,6 +220,10 @@ def applica_tema():
     except Exception:
         ctk.set_default_color_theme("blue")
     carica_font()
+    tk.Misc._register = tk.Misc.register = _register_unico
+    ctk.CTkToplevel._windows_set_titlebar_icon = _icona_dell_app
+    # CustomTkinter crea questo valore solo al clic: se il trascinamento arriva prima dà errore
+    ctk.CTkScrollbar._motion_center_offset = 0
     try:
         for sistema in ctk.ThemeManager.theme.get("CTkFont", {}).values():
             if isinstance(sistema, dict):
@@ -205,7 +235,6 @@ def applica_tema():
 # =========================================================================
 # DISEGNO DI CORNICI E PULSANTI CON OMBRA PIENA (come nel progetto grafico)
 # =========================================================================
-import tkinter as tk
 import tkinter.font as tkfont
 from PIL import ImageTk
 

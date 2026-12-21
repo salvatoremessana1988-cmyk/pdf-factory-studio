@@ -17,7 +17,7 @@ import lingua
 from lingua import tr
 
 NOME_APP = "PDF Factory Studio"
-VERSIONE_APP = "6.5"
+VERSIONE_APP = "6.7"
 AUTORE_APP = "Salvatore Messana"
 URL_CODICE_SORGENTE = "https://github.com/salvatoremessana1988-cmyk/pdf-factory-studio"
 import pdf_editor
@@ -26,6 +26,8 @@ import pdf_traduci
 import pdf_office
 import pdf_scansiona
 import pdf_scansiona_ui
+import pdf_firma
+import pdf_firma_ui
 import lingue_traduzione
 import pop_stile as pop
 
@@ -64,6 +66,7 @@ ICONE_POP = {
     "pdf_to_img": ("pdf2img", pop.VERDE),
     "ruota": ("rotate", pop.CORALLO),
     "modifica": ("edit", pop.LILLA),
+    "firma": ("sign", pop.ROSA),
     "sblocca": ("unlock", pop.LIME),
     "proteggi": ("lock", pop.BLU),
 }
@@ -75,7 +78,7 @@ ICONE_POP = {
 # sidebar e pulsante d'azione leggono tutti da questa tabella.
 # =========================================================================
 FILETYPES_PDF = [("File PDF", "*.pdf")]
-FILETYPES_IMMAGINI = [("Immagini", "*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff")]
+FILETYPES_IMMAGINI = [("Immagini", "*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff *.heic *.heif")]
 FILETYPES_POWERPOINT = [("Presentazioni PowerPoint", " ".join("*" + e for e in pdf_office.ESTENSIONI_POWERPOINT))]
 FILETYPES_EXCEL = [("Fogli Excel", " ".join("*" + e for e in pdf_office.ESTENSIONI_EXCEL))]
 FILETYPES_WORD = [("Documenti Word", " ".join("*" + e for e in pdf_office.ESTENSIONI_WORD))]
@@ -239,6 +242,16 @@ STRUMENTI = {
         "testo_tasto": "Seleziona PDF file", "tipo_file": FILETYPES_PDF, "multiplo": False,
         "nota": "Annota il documento o cambia le scritte già presenti",
         "titolo_sidebar": "Modifica PDF", "testo_azione": "Salva PDF ➔",
+    },
+    "firma": {
+        "nome": "Firma PDF", "badge": "NOVITÀ", "icona": "🖋", "colore": "#DB2777",
+        "desc": "Firma i PDF con la tua firma scritta, disegnata o da immagine, e aggiungi iniziali, data e timbro.",
+        "titolo": "Firmare PDF",
+        "sottotitolo": "Crea la tua firma e mettila dove serve sulle pagine del documento.",
+        "testo_tasto": "Seleziona PDF file", "tipo_file": FILETYPES_PDF, "multiplo": False,
+        "nota": "La tua firma resta sul tuo computer",
+        "titolo_sidebar": "Firma PDF", "testo_azione": "Firma PDF ➔",
+        "titolo_successo": "Il PDF è firmato!",
     },
     "sblocca": {
         "nome": "Sblocca PDF", "badge": "SICUREZZA", "icona": "🔓", "colore": "#16A34A",
@@ -477,6 +490,8 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
         self._in_elaborazione = False
         self._editor_elementi = []      # modifiche in corso nell'editor (sopravvivono a errori/annullamenti)
         self._editor_file = None
+        self._opzioni_da_ripristinare = None    # (strumento, valori) da rimettere nel prossimo pannello
+        self._archivio_firme = None     # firme salvate, lette alla prima apertura di "Firma PDF"
         self._org_pagine = []           # pagine di "Organizza PDF" nell'ordine scelto
         self._org_file = []             # file di cui le pagine sono già in _org_pagine
         self._org_cache = {}            # miniature e misure delle pagine {percorso: dict}
@@ -512,8 +527,10 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
     # MODIFICHE NON SALVATE NELL'EDITOR
     # =========================================================================
     def _modifiche_non_salvate(self):
-        """Numero di modifiche in corso in "Modifica PDF" (0 se l'editor non è aperto)."""
-        if self.strumento_corrente != "modifica" or getattr(self, "_schermata", None) != "workspace":
+        """Numero di modifiche in corso in "Modifica PDF", "Firma PDF" o "Organizza PDF" (0 se non sono aperti)."""
+        if self.strumento_corrente == "organizza" and getattr(self, "_schermata", None) == "workspace":
+            return int(self._organizza_modificato())
+        if self.strumento_corrente not in ("modifica", "firma") or getattr(self, "_schermata", None) != "workspace":
             return 0
         editor = getattr(self, "editor", None)
         try:
@@ -532,8 +549,10 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
         if not self._modifiche_non_salvate():
             return True
         domanda = (tr("Hai modifiche non salvate nel PDF. Vuoi chiudere l'app e perderle?") if chiusura
+                   else tr("Hai cambiato le pagine e non le hai salvate. Vuoi uscire e perdere le modifiche?")
+                   if self.strumento_corrente == "organizza"
                    else tr("Hai modifiche non salvate nel PDF. Vuoi uscire dall'editor e perderle?"))
-        if not messagebox.askyesno(tr("Modifica PDF"), domanda, parent=self):
+        if not messagebox.askyesno(tr(STRUMENTI[self.strumento_corrente]["nome"]), domanda, parent=self):
             return False
         self._editor_file, self._editor_elementi = None, []
         return True
@@ -801,17 +820,33 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
 
     def cambia_lingua(self, codice):
         """Applica subito la nuova lingua: ridisegna barra in alto e schermata attuale."""
+        schermata = getattr(self, "_schermata", "dashboard")
+        stato_editor = None
+        if schermata == "workspace":
+            if self.strumento_corrente in ("modifica", "firma"):
+                editor = getattr(self, "editor", None)
+                if editor is not None and editor.winfo_exists():
+                    stato_editor = editor.stato()
+            else:
+                # le opzioni scelte restano; le voci dei menu a tendina si ritrovano nella lingua nuova
+                valori = self._leggi_opzioni_ui()
+                tradotte = [n for n, t in self._CAMPI_OPZIONI.get(self.strumento_corrente, ()) if t == "voce"]
+                valori.update({n: lingua.originale(valori[n]) for n in tradotte if n in valori})
         lingua.salva_lingua(codice)
+        if schermata == "workspace" and stato_editor is None:
+            valori.update({n: tr(valori[n]) for n in tradotte if n in valori})
+            self._opzioni_da_ripristinare = (self.strumento_corrente, valori)
         pdf_engine.logger.info("Lingua cambiata: %s", lingua.LINGUA)
         self.title(NOME_APP + tr(" - Gestione & Conversione PDF con OCR"))
         for w in self.navbar.winfo_children():
             w.destroy()
         self._costruisci_navbar()
-        schermata = getattr(self, "_schermata", "dashboard")
         if schermata == "upload":
             self.mostra_schermata_upload()
         elif schermata == "workspace" and self.file_selezionati:
             self.mostra_schermata_workspace()
+            if stato_editor is not None and self._schermata == "workspace":
+                self.editor.riprendi(stato_editor)
         elif schermata == "successo" and self.risultato_output:
             self.mostra_schermata_successo()
         else:
@@ -1001,6 +1036,11 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
             )
         if not validi:
             return
+        if not multiplo and len(validi) > 1:
+            messagebox.showinfo(tr(info.get("nome", "PDF")), tr(
+                "Questo strumento lavora su un file alla volta: uso solo '{nome}'.",
+                nome=os.path.basename(validi[0])))
+            validi = validi[:1]
 
         pronti = []
         for p in validi:
@@ -1105,6 +1145,9 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
         if self.strumento_corrente == "scansiona":
             self._scan_mostra_pagine()
             return
+        if (getattr(self, "_schermata", None) == "workspace" and self._opzioni_da_ripristinare is None
+                and self.file_selezionati and STRUMENTI[self.strumento_corrente]["multiplo"]):
+            self._opzioni_da_ripristinare = (self.strumento_corrente, self._leggi_opzioni_ui())
         self.pulisci_schermo()
         self._schermata = "workspace"
 
@@ -1112,7 +1155,7 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
             self.mostra_schermata_upload()
             return
 
-        if self.strumento_corrente == "modifica":
+        if self.strumento_corrente in ("modifica", "firma"):
             self._mostra_editor()
             return
 
@@ -1129,7 +1172,7 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
         top_bar = ctk.CTkFrame(area_sinistra, fg_color="transparent")
         top_bar.pack(fill="x", pady=(0, 15))
 
-        btn_back = pop.Pulsante(top_bar, testo=tr("←  Cambia file"), comando=self.mostra_schermata_upload,
+        btn_back = pop.Pulsante(top_bar, testo=tr("←  Cambia file"), comando=self._cambia_file,
                                 colore=pop.CARTA, altezza=34, dim_font=13, ombra=3, raggio=10)
         btn_back.pack(side="left")
 
@@ -1186,7 +1229,10 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
             c = idx % cols
 
             nome = os.path.basename(self._nome_originale(file_path))
-            dim_testo = _dimensione_leggibile(os.path.getsize(file_path))
+            try:
+                dim_testo = _dimensione_leggibile(os.path.getsize(file_path))
+            except OSError:
+                dim_testo = tr("File non trovato")
 
             cornice = pop.Cornice(grid_container, raggio=16, ombra=5, margine=6)
             cornice.grid(row=r, column=c, padx=12, pady=12, sticky="n")
@@ -1259,7 +1305,7 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
 
             # Dettagli (dimensione + pagine se PDF)
             dettagli_str = f"{dim_testo}"
-            if file_path.lower().endswith(".pdf"):
+            if file_path.lower().endswith(".pdf") and os.path.isfile(file_path):
                 info = self._info_pdf(file_path)
                 pagine = info.get("pages", 1)
                 is_scanned = info.get("is_scanned", False)
@@ -1295,6 +1341,7 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
     # =========================================================================
     def _mostra_editor(self):
         file_path = self.file_selezionati[0]
+        firma = self.strumento_corrente == "firma"
         if self._editor_file != file_path:
             # Nuovo file: si riparte senza modifiche
             self._editor_file = file_path
@@ -1302,7 +1349,10 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
 
         def salva(elementi):
             if not elementi:
-                messagebox.showinfo(tr("Modifica PDF"), tr("Non hai ancora fatto modifiche da salvare."))
+                if firma:
+                    messagebox.showinfo(tr("Firma PDF"), tr("Metti almeno un campo sulla pagina, per esempio la tua firma."))
+                else:
+                    messagebox.showinfo(tr("Modifica PDF"), tr("Non hai ancora fatto modifiche da salvare."))
                 return
             self._editor_elementi = elementi
             self.avvia_elaborazione()
@@ -1316,13 +1366,17 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
             self.mostra_schermata_upload()
 
         try:
-            self.editor = pdf_editor.EditorPDF(
-                self.main_container, file_path, elementi=self._editor_elementi,
-                on_salva=salva, on_indietro=indietro, on_cambio=cambio,
-                nome_visualizzato=os.path.basename(self._nome_originale(file_path)))
+            opzioni = dict(elementi=self._editor_elementi, on_salva=salva, on_indietro=indietro, on_cambio=cambio,
+                           nome_visualizzato=os.path.basename(self._nome_originale(file_path)))
+            if firma:
+                if self._archivio_firme is None:
+                    self._archivio_firme = pdf_firma.ArchivioFirme()
+                self.editor = pdf_firma_ui.EditorFirma(self.main_container, file_path, self._archivio_firme, **opzioni)
+            else:
+                self.editor = pdf_editor.EditorPDF(self.main_container, file_path, **opzioni)
         except Exception as e:
             pdf_engine.logger.exception("Apertura editor non riuscita")
-            messagebox.showerror(tr("Modifica PDF"), tr("Impossibile aprire il PDF nell'editor:") + f"\n{e}")
+            messagebox.showerror(tr(STRUMENTI[self.strumento_corrente]["nome"]), tr("Impossibile aprire il PDF nell'editor:") + f"\n{e}")
             self.mostra_schermata_upload()
             return
         self.editor.pack(fill="both", expand=True)
@@ -1330,6 +1384,21 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
     # =========================================================================
     # "ORGANIZZA PDF": stato delle pagine
     # =========================================================================
+    def _organizza_modificato(self):
+        """Vero se le pagine non sono più quelle dei file, tutte e nel loro ordine."""
+        originali = [(f, n) for f in self._org_file for n in range(len(self._org_cache.get(f, {}).get("misure", ())))]
+        return originali != [(p.get("file"), p.get("pagina")) for p in self._org_pagine] or \
+            any(p.get("rotazione") for p in self._org_pagine)
+
+    def _cambia_file(self):
+        """"Cambia file": si ricomincia da capo, senza i file scelti prima."""
+        if self.strumento_corrente == "organizza" and self._organizza_modificato() and not messagebox.askyesno(
+                tr("Organizza PDF"), tr("Le modifiche alle pagine andranno perse. Vuoi cambiare file?"), parent=self):
+            return
+        self.file_selezionati = []
+        self._reimposta_organizza()
+        self.mostra_schermata_upload()
+
     def _reimposta_organizza(self):
         self._org_pagine = []
         self._org_file = []
@@ -1467,13 +1536,14 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
             except Exception:
                 pdf_engine.logger.warning("Opzioni non ripristinate", exc_info=True)
 
-    # Campi delle opzioni di ogni strumento: (attributo del widget o variabile, tipo)
+    # Campi delle opzioni di ogni strumento: (attributo del widget o variabile, tipo).
+    # "voce" è un menu a tendina con le voci tradotte.
     _CAMPI_OPZIONI = {
-        "pdf_to_word": (("var_word_mode", "var"), ("cb_word_lang", "combo")),
+        "pdf_to_word": (("var_word_mode", "var"), ("cb_word_lang", "voce")),
         "dividi": (("var_split_mode", "var"), ("entry_start", "entry"), ("entry_end", "entry"),
                    ("entry_pages_custom", "entry")),
         "comprimi": (("var_comp_level", "var"),),
-        "img_to_pdf": (("var_img_formato", "var"), ("var_img_orient", "var"), ("var_img_margine", "var")),
+        "img_to_pdf": (("var_img_formato", "voce"), ("var_img_orient", "voce"), ("var_img_margine", "voce")),
         "pdf_to_img": (("var_img_format", "var"),),
         "pdf_to_excel": (("var_excel_fogli", "var"),),
         "ruota": (("var_rotate_angle", "var"), ("entry_rotate_pages", "entry")),
@@ -1568,9 +1638,10 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
             font=ctk.CTkFont(size=12),
             height=36,
             corner_radius=8,
-            border_color="#111111"
+            border_color="#111111",
+            state="readonly"
         )
-        self.cb_word_lang.set(tr("Italiano (ita)"))
+        self.cb_word_lang.set(tr("Italiano (ita)") if lingua.LINGUA == "it" else tr("Inglese (eng)"))
         self.cb_word_lang.pack(fill="x", pady=2)
 
         # Box Informativo OCR (Stile iLovePDF)
@@ -1586,6 +1657,26 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
             wraplength=265
         )
         lbl_info.pack(padx=12, pady=12)
+
+    def _pannello_scorrevole(self, parent):
+        """Contenitore per pannelli lunghi: la barra di scorrimento compare solo se la finestra è troppo bassa."""
+        pannello = ctk.CTkScrollableFrame(parent, fg_color="transparent")
+        pannello.pack(fill="both", expand=True)
+        tela, barra = pannello._parent_canvas, pannello._scrollbar
+        tela.configure(yscrollincrement=12)
+        barra.grid_remove()
+
+        def controlla(event=None):
+            serve = pannello.winfo_reqheight() > tela.winfo_height() > 1
+            if serve != bool(barra.winfo_manager()):
+                if serve:
+                    barra.grid()
+                else:
+                    barra.grid_remove()
+                    tela.yview_moveto(0)
+        pannello.bind("<Configure>", controlla, add="+")
+        tela.bind("<Configure>", controlla, add="+")
+        return pannello
 
     def _box_informativo(self, parent, testo, colore=COLOR_INFO_BG, pady=(0, 12)):
         box = ctk.CTkFrame(parent, fg_color=colore, border_color=COLOR_INFO_BORDER, border_width=2, corner_radius=12)
@@ -1641,7 +1732,8 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
     def _opzioni_unisci(self, parent):
         lbl_info = ctk.CTkLabel(
             parent, 
-            text=tr("{n} file PDF pronti per essere uniti.", n=len(self.file_selezionati)),
+            text=tr("{n} file PDF pronti per essere uniti.", n=len(self.file_selezionati))
+            if len(self.file_selezionati) != 1 else tr("1 file PDF pronto. Aggiungine almeno un altro."),
             font=pop.font(13, True),
             text_color=COLOR_TEXT_TITLE
         )
@@ -1689,6 +1781,13 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
 
         self.entry_pages_custom = ctk.CTkEntry(parent, placeholder_text=tr("Es: 1, 3, 5-7"))
         self.entry_pages_custom.pack(fill="x", pady=(2, 10))
+
+        # Scrivere in un campo sceglie anche la sua modalità
+        def scegli(modo):
+            return lambda e: self.var_split_mode.set(modo) if e.char or e.num == 1 else None
+        for campo, modo in ((self.entry_start, "range"), (self.entry_end, "range"), (self.entry_pages_custom, "custom")):
+            campo.bind("<Button-1>", scegli(modo))
+            campo.bind("<KeyRelease>", scegli(modo))
 
         rb_all = ctk.CTkRadioButton(parent, text=tr("Separa tutte le pagine in file singoli"), variable=self.var_split_mode, value="all")
         rb_all.pack(anchor="w", pady=4)
@@ -1811,7 +1910,7 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
     def _opzioni_ocr(self, parent):
         """Pannello opzioni come iLovePDF: Migliora l'OCR, Colore di output, Lingue del documento."""
         if not hasattr(self, "_ocr_lingue"):
-            self._ocr_lingue = ["ita"]
+            self._ocr_lingue = ["ita" if lingua.LINGUA == "it" else "eng"]
             self.var_ocr_ruota = tk.BooleanVar(value=True)
             self.var_ocr_raddrizza = tk.BooleanVar(value=True)
             self.var_ocr_colore = tk.StringVar(value="Originale")
@@ -1967,6 +2066,7 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
             layout = lingua.leggi_valore("traduci_layout", "mantieni")
             self.var_trad_layout = tk.StringVar(value=layout if layout in ("mantieni", "solo_testo") else "mantieni")
 
+        parent = self._pannello_scorrevole(parent)
         box = ctk.CTkFrame(parent, fg_color=COLOR_INFO_BG, border_color=COLOR_INFO_BORDER, border_width=2,
                            corner_radius=12)
         box.pack(fill="x", pady=(0, 12))
@@ -2270,6 +2370,11 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
         if self.strumento_corrente == "scansiona":
             self._scan_ferma_telefono()      # da qui in poi le pagine non cambiano più
             self._scan_leggi_eventi()
+        mancanti = [os.path.basename(self._nome_originale(f)) for f in self.file_selezionati if not os.path.isfile(f)]
+        if mancanti:
+            messagebox.showwarning(tr("File non trovato"), tr(
+                "Questi file non ci sono più: sono stati spostati o eliminati.\n\n") + "\n".join(mancanti[:10]))
+            return
         file_input = self._nome_originale(self.file_selezionati[0])
         base_name = os.path.splitext(os.path.basename(file_input))[0]
 
@@ -2325,7 +2430,7 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
             elif self.strumento_corrente == "ruota":
                 params["angle"] = self.var_rotate_angle.get()
                 params["pages"] = self.entry_rotate_pages.get().strip()
-            elif self.strumento_corrente == "modifica":
+            elif self.strumento_corrente in ("modifica", "firma"):
                 params["elementi"] = list(self._editor_elementi)
             elif self.strumento_corrente == "sblocca":
                 params["protezione"] = self._protezione_file(self.file_selezionati[0])
@@ -2333,6 +2438,10 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
                 password = self.entry_pwd.get()
                 if not password:
                     messagebox.showinfo(tr("Proteggi PDF"), tr("Scrivi una password."))
+                    self.entry_pwd.focus_set()
+                    return
+                if len(password) > pdf_engine.MAX_PASSWORD:
+                    messagebox.showinfo(tr("Proteggi PDF"), tr("La password può avere al massimo 40 caratteri."))
                     self.entry_pwd.focus_set()
                     return
                 if password != self.entry_pwd2.get():
@@ -2461,6 +2570,13 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
                 defaultextension=".pdf",
                 filetypes=[(tr("File PDF"), "*.pdf")]
             )
+        elif self.strumento_corrente == "firma":
+            output_path = filedialog.asksaveasfilename(
+                title=tr("Salva PDF firmato"),
+                initialfile=f"{base_name}_{tr('firmato')}.pdf",
+                defaultextension=".pdf",
+                filetypes=[(tr("File PDF"), "*.pdf")]
+            )
         elif self.strumento_corrente == "sblocca":
             output_path = filedialog.asksaveasfilename(
                 title=tr("Salva PDF sbloccato"),
@@ -2480,6 +2596,17 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
 
         if not output_path:
             return
+        if os.path.isdir(output_path):
+            estensione = "pdf" if self.strumento_corrente == "dividi" else params["format"]
+            try:
+                presenti = pdf_engine.file_gia_presenti(self.file_selezionati[0], output_path, estensione)
+            except Exception:
+                presenti = []          # il PDF non si apre: lo dirà l'elaborazione
+            if presenti and not messagebox.askyesno(tr(STRUMENTI[self.strumento_corrente]["nome"]), (
+                    tr("Nella cartella c'è già '{nome}'. Vuoi sostituirlo?", nome=presenti[0]) if len(presenti) == 1 else
+                    tr("Nella cartella ci sono già {n} file con lo stesso nome, per esempio '{nome}'. Vuoi sostituirli?",
+                       n=len(presenti), nome=presenti[0])), icon="warning", parent=self):
+                return
 
         # 3. Mostra la Schermata di Caricamento (Interfaccia di Elaborazione)
         self._in_elaborazione = True
@@ -2586,7 +2713,7 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
                     self._aggiorna_progresso_ui(evento[1], evento[2])
                 elif tipo == "fatto":
                     self._in_elaborazione = False
-                    if self.strumento_corrente == "modifica":
+                    if self.strumento_corrente in ("modifica", "firma"):
                         self._editor_file, self._editor_elementi = None, []
                     elif self.strumento_corrente == "scansiona":
                         self._scan_azzera()
@@ -2655,7 +2782,7 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
             elif tool == "comprimi":
                 esito = pdf_engine.compress_pdf(files[0], output_path, level=params.get("level", "recommended"),
                                                 progress_callback=cb)
-                if esito["dopo"] < esito["prima"]:
+                if esito["prima"] - esito["dopo"] >= esito["prima"] * 0.01:
                     messaggio = tr("Da {prima} a {dopo}", prima=_dimensione_leggibile(esito['prima']),
                                   dopo=_dimensione_leggibile(esito['dopo'])) + f" (-{esito['risparmio_percento']:.0f}%)"
                 else:
@@ -2710,7 +2837,7 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
                 pdf_engine.pdf_to_images(files[0], output_path, img_format=params.get("format", "png"),
                                          progress_callback=cb)
 
-            elif tool == "modifica":
+            elif tool in ("modifica", "firma"):
                 pdf_engine.apply_edits(files[0], output_path, params.get("elementi", []), progress_callback=cb)
 
             elif tool == "sblocca":
@@ -2787,6 +2914,8 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
             except queue.Empty:
                 pass
         self._scan_azzera()
+        if self._archivio_firme is not None:
+            self._archivio_firme.chiudi()
         for cartella in self._cartelle_temporanee:
             shutil.rmtree(cartella, ignore_errors=True)
         self.destroy()
@@ -2840,8 +2969,10 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
             )
             lbl_extra.pack(padx=14, pady=8)
 
-        # Pulsante principale: "Apri documento"
-        btn_apri_file = pop.Pulsante(center_card, testo=tr("Apri Documento  →"), comando=self.apri_file_risultato,
+        # Pulsante principale: "Apri documento" (o la cartella, se i file creati sono più di uno)
+        cartella = os.path.isdir(self.risultato_output)
+        btn_apri_file = pop.Pulsante(center_card, testo=tr("Apri cartella  →") if cartella else tr("Apri Documento  →"),
+                                     comando=self.apri_file_risultato,
                                      colore=pop.LIME, altezza=54, larghezza=330, dim_font=17, ombra=5, raggio=14)
         btn_apri_file.pack(pady=6)
 
@@ -2849,7 +2980,8 @@ class PDFSuiteApp(pdf_scansiona_ui.ScansionaMixin, _BaseApp):
         btn_apri_cartella = pop.Pulsante(center_card, testo=tr("Mostra nella cartella"), comando=self.apri_cartella_risultato,
                                          colore=pop.GIALLO, altezza=44, larghezza=330, dim_font=14, ombra=4,
                                          raggio=12, icona="folder")
-        btn_apri_cartella.pack(pady=6)
+        if not cartella:
+            btn_apri_cartella.pack(pady=6)
 
         # Torna al menu principale
         btn_home = ctk.CTkButton(

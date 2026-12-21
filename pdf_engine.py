@@ -4,6 +4,7 @@ import os
 import sys
 import io
 import re
+import contextlib
 import shutil
 import secrets
 import logging
@@ -16,6 +17,12 @@ from docx.oxml import parse_xml
 from docx.oxml.ns import nsdecls
 from PIL import Image, ImageOps
 import pymupdf
+
+try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()      # foto HEIC degli iPhone
+except Exception:
+    pillow_heif = None
 
 from lingua import tr
 
@@ -336,6 +343,9 @@ def unlock_pdf(input_path, output_path, password=None, progress_callback=None):
     return esito
 
 
+MAX_PASSWORD = 40        # oltre, la libreria PDF non la accetta
+
+
 @_scrive_in_sicurezza()
 def protect_pdf(input_path, output_path, password, blocca_stampa=False, blocca_copia=False,
                 progress_callback=None):
@@ -345,6 +355,8 @@ def protect_pdf(input_path, output_path, password, blocca_stampa=False, blocca_c
     """
     if not password:
         raise PdfSuiteError(tr("Scrivi una password."))
+    if len(password) > MAX_PASSWORD:
+        raise PdfSuiteError(tr("La password può avere al massimo 40 caratteri."))
     permessi = _PERMESSI_TUTTI
     if blocca_stampa:
         permessi &= ~(pymupdf.PDF_PERM_PRINT | pymupdf.PDF_PERM_PRINT_HQ)
@@ -369,6 +381,8 @@ def protect_pdf(input_path, output_path, password, blocca_stampa=False, blocca_c
 
 def _open_pdf(pdf_path):
     """Apre un PDF con PyMuPDF dando un messaggio chiaro se è protetto o danneggiato."""
+    if isinstance(pdf_path, str) and not os.path.isfile(pdf_path):
+        raise PdfSuiteError(tr("File non trovato: {nome}", nome=os.path.basename(pdf_path)))
     try:
         doc = pymupdf.open(pdf_path)
     except Exception as e:
@@ -392,15 +406,21 @@ def get_pdf_info(pdf_path):
         sample_pages = min(total_pages, 3)
         total_chars = 0
         total_drawings = 0
+        con_testo = senza_testo = 0
         for i in range(sample_pages):
             p = doc[i]
             text = p.get_text()
             total_chars += len(text.strip())
-            total_drawings += len(p.get_drawings())
+            disegni = len(p.get_drawings())
+            total_drawings += disegni
+            if _pagina_ha_testo(p, _pagina_scansionata(p)):
+                con_testo += 1
+            elif disegni >= 25 or p.get_images():
+                senza_testo += 1
 
         avg_chars = total_chars / max(sample_pages, 1)
         avg_drawings = total_drawings / max(sample_pages, 1)
-        is_scanned = avg_chars < 40  # Meno di 40 caratteri a pagina = probabile scansione/immagine
+        is_scanned = senza_testo > 0 and con_testo == 0   # solo immagini: poco testo vero non basta
         has_vectors = avg_drawings >= 25  # Più di 25 elementi vettoriali = modulo, tabella o form ufficiale
 
         doc.close()
@@ -506,10 +526,16 @@ def convert_pdf_to_word_ocr(input_pdf, output_docx, lang="ita", progress_callbac
                 giro = 0
             if giro:
                 page.set_rotation((page.rotation + giro) % 360)
+            if _pagina_scansionata(page):
+                _raddrizza_pagina(page)
+                angolo = rileva_inclinazione(page)
+                if angolo:
+                    _ridisegna_scansione(page, angolo)
             _avanza(progress_callback, percent, messaggio)
 
             # Render pagina a 200 DPI per ottima precisione OCR
-            pix = page.get_pixmap(dpi=200)
+            pix, linee = _senza_griglie(page.get_pixmap(dpi=200), 200)
+            pix.set_dpi(200, 200)
             if ocr_doc is not None:
                 ocr_doc.close()
                 ocr_doc = None
@@ -517,6 +543,7 @@ def convert_pdf_to_word_ocr(input_pdf, output_docx, lang="ita", progress_callbac
                 ocr_pdf_bytes = pix.pdfocr_tobytes(language=lang, tessdata=tessdata)
                 ocr_doc = pymupdf.open("pdf", ocr_pdf_bytes)
                 active_page = ocr_doc[0]
+                _disegna_griglia(active_page, linee)
             except Exception as e:
                 # Fallback alla pagina corrente se OCR fallisce
                 logger.warning("OCR non riuscito a pagina %d: %s", page_idx + 1, e)
@@ -802,23 +829,27 @@ def _render_background_without_text(doc_pdf, page_idx, lines_to_remove, dpi=200)
     return pix
 
 
+def _raddrizza_pagina(page):
+    """Toglie la rotazione lasciando la pagina come la si vede, anche se è ritagliata (CropBox)."""
+    if not page.rotation:
+        return
+    cb, mb = page.cropbox, page.mediabox
+    if abs(cb.width - mb.width) > 0.01 or abs(cb.height - mb.height) > 0.01:
+        # remove_rotation ragiona solo sul foglio intero: la parte visibile diventa il foglio
+        page.set_mediabox(pymupdf.Rect(cb.x0, mb.y1 - cb.y1, cb.x1, mb.y1 - cb.y0))
+    page.remove_rotation()
+
+
 def _pdf_senza_rotazioni(doc):
     """
-    Se qualche pagina è ruotata, restituisce una copia con la rotazione "applicata"
-    (pagine diritte, rotazione 0): così testo, sfondo e pagina Word usano tutti
-    le stesse coordinate della pagina come la si vede.
+    Applica la rotazione alle pagine ruotate (pagine diritte, rotazione 0): così testo, sfondo
+    e pagina Word usano tutti le stesse coordinate della pagina come la si vede. Cambia solo
+    il documento in memoria.
     """
-    if not any(p.rotation for p in doc):
-        return doc
-    nuovo = pymupdf.open()
-    for pno, p in enumerate(doc):
-        if p.rotation:
-            pagina = nuovo.new_page(width=p.rect.width, height=p.rect.height)
-            pagina.show_pdf_page(pagina.rect, doc, pno)
-        else:
-            nuovo.insert_pdf(doc, from_page=pno, to_page=pno)
-    doc.close()
-    return nuovo
+    for pno in range(len(doc)):
+        if doc[pno].rotation:
+            _raddrizza_pagina(doc[pno])
+    return doc
 
 
 def convert_pdf_to_word_high_fidelity(input_pdf, output_docx, progress_callback=None):
@@ -1065,6 +1096,65 @@ def convert_pdf_to_word_standard(input_pdf, output_docx, progress_callback=None)
     _avanza(progress_callback, 1.0, tr("Conversione completata!"))
 
 
+def _pagine_senza_testo(doc):
+    """(pagine con testo vero, pagine fatte solo di immagini o disegni) come liste di indici da 0."""
+    con, senza = [], []
+    for p in doc:
+        if _pagina_ha_testo(p, _pagina_scansionata(p)):
+            con.append(p.number)
+        elif p.get_images() or len(p.get_drawings()) >= 25:
+            senza.append(p.number)
+    return con, senza
+
+
+def _scansioni_in_testo(input_pdf, pagine, output_pdf, lang, progress_callback=None, fine=0.5):
+    """Copia del PDF in cui le pagine scansionate indicate sono riscritte con il testo letto dall'OCR,
+    nella stessa posizione. Le altre pagine, e quelle dove non si legge quasi nulla (foto), restano uguali."""
+    tessdata = os.path.abspath(prepara_lingue_ocr([lang], progress_callback))
+    file_font = next((f for f in _FONT_FILES[("Arial", False)] if os.path.isfile(f)), None)
+    font = pymupdf.Font(fontfile=file_font) if file_font else pymupdf.Font("helv")
+    doc = _open_pdf(input_pdf)
+    try:
+        for i, pno in enumerate(pagine):
+            valore = fine * i / len(pagine)
+            messaggio = tr("Riconoscimento OCR pagina {n} di {tot}...", n=pno + 1, tot=len(doc))
+            _avanza(progress_callback, valore, messaggio)
+            page = doc[pno]
+            _raddrizza_pagina(page)
+            giro = rileva_rotazione(page, lang, tessdata, progress_callback, valore, messaggio)
+            if giro:
+                page.set_rotation(giro)
+                _raddrizza_pagina(page)
+            angolo = rileva_inclinazione(page)
+            if angolo:
+                _ridisegna_scansione(page, angolo)
+            _avanza(progress_callback, valore, messaggio)
+            ocr = _strato_testo_ocr(page, lang, tessdata)
+            try:
+                if len(ocr[0].get_text("words")) < 10:
+                    continue
+                nuova = doc.new_page(pno, width=page.rect.width, height=page.rect.height)
+                scrittore = pymupdf.TextWriter(nuova.rect)
+                for b in ocr[0].get_text("dict")["blocks"]:
+                    for riga in b.get("lines", []):
+                        for gruppo in _group_line_spans(riga["spans"]):
+                            testo = "".join(sp["text"] for sp in gruppo).strip()
+                            x0, x1 = gruppo[0]["bbox"][0], gruppo[-1]["bbox"][2]
+                            if not testo or abs(riga["dir"][1]) > 0.1:
+                                continue
+                            dim = max(sp["size"] for sp in gruppo)
+                            naturale = font.text_length(testo, fontsize=dim) or 1
+                            dim = max(4.0, min(dim, dim * (x1 - x0) / naturale))
+                            scrittore.append(pymupdf.Point(x0, gruppo[0]["origin"][1]), testo, font=font, fontsize=dim)
+                scrittore.write_text(nuova)
+                doc.delete_page(pno + 1)
+            finally:
+                ocr.close()
+        doc.save(output_pdf, garbage=3, deflate=True)
+    finally:
+        doc.close()
+
+
 @_scrive_in_sicurezza("output_docx")
 def convert_pdf_to_word(input_pdf, output_docx, mode="auto", lang="ita", progress_callback=None):
     """
@@ -1083,7 +1173,22 @@ def convert_pdf_to_word(input_pdf, output_docx, mode="auto", lang="ita", progres
         convert_pdf_to_word_standard(input_pdf, output_docx, progress_callback=progress_callback)
     else:  # auto
         info = get_pdf_info(input_pdf)
-        if info.get("is_scanned", False):
+        with _open_pdf(input_pdf) as doc:
+            con_testo, senza_testo = _pagine_senza_testo(doc)
+        if senza_testo and con_testo:
+            # Documento misto: prima si leggono le pagine scansionate, poi si converte tutto insieme
+            temporanea = tempfile.mkdtemp(prefix="pdfsuite_misto_")
+            try:
+                letto = os.path.join(temporanea, "letto.pdf")
+                _scansioni_in_testo(input_pdf, senza_testo, letto, lang, progress_callback)
+
+                def seconda_parte(valore, messaggio):
+                    _avanza(progress_callback, 0.5 + 0.5 * valore, messaggio)
+                motore = convert_pdf_to_word_high_fidelity if info.get("has_vectors") else convert_pdf_to_word_standard
+                motore(letto, output_docx, progress_callback=seconda_parte)
+            finally:
+                shutil.rmtree(temporanea, ignore_errors=True)
+        elif senza_testo:
             if progress_callback:
                 progress_callback(0.05, tr("Rilevato PDF scansionato/immagine: avvio motore OCR..."))
             convert_pdf_to_word_ocr(input_pdf, output_docx, lang=lang, progress_callback=progress_callback)
@@ -1137,6 +1242,69 @@ def _safe_stem(path):
     return os.path.splitext(os.path.basename(path))[0]
 
 
+def _segnalibri(src, posizioni):
+    """Segnalibri di 'src' per un nuovo documento: posizioni = {pagina di src: pagina nuova}, da 0.
+    Restano solo quelli delle pagine tenute; un capitolo senza la sua pagina resta se ha voci dentro."""
+    try:
+        voci = src.get_toc(simple=False)
+    except Exception as e:
+        logger.warning("Segnalibri non leggibili: %s", e)
+        return []
+    tenuti, serve = [], 0          # si legge dal fondo: così si sa se sotto un capitolo è rimasto qualcosa
+    for livello, titolo, pagina, dest in reversed(voci):
+        nuova = posizioni.get(pagina - 1) if pagina > 0 else None
+        if nuova is not None:
+            punto = dest.get("to")
+            arrivo = {"kind": pymupdf.LINK_GOTO, "page": nuova, "zoom": dest.get("zoom") or 0}
+            if isinstance(punto, pymupdf.Point) and not src[pagina - 1].rotation:
+                arrivo["to"] = punto
+            for chiave in ("bold", "italic", "color"):
+                if dest.get(chiave):
+                    arrivo[chiave] = dest[chiave]
+            tenuti.append([livello, titolo, nuova + 1, arrivo])
+        elif serve > livello and tenuti:
+            tenuti.append([livello, titolo, tenuti[-1][2], dict(tenuti[-1][3])])
+        else:
+            continue
+        serve = livello
+    tenuti.reverse()
+    precedente = 0
+    for v in tenuti:               # niente salti di livello: il PDF non li accetta
+        v[0] = precedente = min(v[0], precedente + 1)
+    return tenuti
+
+
+def _metti_segnalibri(out, voci):
+    if not voci:
+        return
+    try:
+        out.set_toc(voci)
+    except Exception as e:
+        logger.warning("Segnalibri non riportati: %s", e)
+
+
+def _ripara_collegamenti(out, src, posizioni):
+    """Rimette i collegamenti tra pagine diverse, persi copiando le pagine una alla volta.
+    posizioni: [(pagina di src, pagina nuova)]."""
+    prima = {}
+    for vecchia, nuova in posizioni:
+        prima.setdefault(vecchia, nuova)
+    for vecchia, nuova in posizioni:
+        try:
+            for c in src[vecchia].get_links():
+                arrivo = c.get("page", -1)
+                if c["kind"] not in (pymupdf.LINK_GOTO, pymupdf.LINK_NAMED) or not isinstance(arrivo, int):
+                    continue
+                if arrivo == vecchia or arrivo not in prima:
+                    continue
+                voce = {"kind": pymupdf.LINK_GOTO, "from": c["from"], "page": prima[arrivo]}
+                if isinstance(c.get("to"), pymupdf.Point):
+                    voce["to"] = c["to"]
+                out[nuova].insert_link(voce)
+        except Exception as e:
+            logger.warning("Collegamenti della pagina %d non riportati: %s", vecchia + 1, e)
+
+
 @_scrive_in_sicurezza()
 def merge_pdfs(file_list, output_path, progress_callback=None):
     """Unisce una lista di file PDF, nell'ordine dato, in un unico documento."""
@@ -1144,19 +1312,55 @@ def merge_pdfs(file_list, output_path, progress_callback=None):
         raise PdfSuiteError(tr("Seleziona almeno due PDF da unire."))
     out = pymupdf.open()
     total = len(file_list)
+    segnalibri = []
     try:
         for idx, path in enumerate(file_list):
             _avanza(progress_callback, idx / total * 0.9, tr("Aggiunta file {n} di {tot}...", n=idx + 1, tot=total))
             src = _open_pdf(path)
             try:
+                inizio = len(out)
                 out.insert_pdf(src)
+                segnalibri += _segnalibri(src, {p: inizio + p for p in range(len(src))})
             finally:
                 src.close()
         _avanza(progress_callback, 0.92, tr("Scrittura documento unificato..."))
+        _metti_segnalibri(out, segnalibri)
         out.save(output_path, garbage=3, deflate=True)
     finally:
         out.close()
     _avanza(progress_callback, 1.0, tr("Unione completata!"))
+
+
+def nomi_pagine(input_path, pagine, estensione):
+    """Nomi dei file prodotti, uno per pagina ("doc_pagina_1.pdf"...)."""
+    return [f"{_safe_stem(input_path)}_{tr('pagina')}_{i + 1}.{estensione}" for i in range(pagine)]
+
+
+def file_gia_presenti(input_path, cartella, estensione):
+    """Quali file di Dividi (pagina per pagina) o PDF in Immagini ci sono già nella cartella."""
+    with _open_pdf(input_path) as doc:
+        nomi = nomi_pagine(input_path, len(doc), estensione)
+    return [n for n in nomi if os.path.exists(os.path.join(cartella, n))]
+
+
+@contextlib.contextmanager
+def _cartella_in_sicurezza(destinazione):
+    """I file nascono in una cartella provvisoria e vanno in 'destinazione' solo quando ci sono tutti:
+    con un errore o con Annulla non resta niente a metà e i file di prima non si toccano."""
+    esisteva = os.path.isdir(destinazione)
+    os.makedirs(destinazione, exist_ok=True)
+    provvisoria = tempfile.mkdtemp(prefix=".~pdfsuite_", dir=destinazione)
+    try:
+        yield provvisoria
+        for nome in sorted(os.listdir(provvisoria)):
+            os.replace(os.path.join(provvisoria, nome), os.path.join(destinazione, nome))
+    finally:
+        shutil.rmtree(provvisoria, ignore_errors=True)
+        if not esisteva:
+            try:
+                os.rmdir(destinazione)        # solo se è rimasta vuota
+            except OSError:
+                pass
 
 
 @_scrive_in_sicurezza("output_target", salta=lambda a: a.get("mode") == "all")
@@ -1170,7 +1374,6 @@ def split_pdf(input_path, mode, data, output_target, progress_callback=None):
     src = _open_pdf(input_path)
     try:
         total_pages = len(src)
-        base_name = _safe_stem(input_path)
 
         if mode == "range":
             try:
@@ -1196,19 +1399,23 @@ def split_pdf(input_path, mode, data, output_target, progress_callback=None):
                 for i, p in enumerate(pagine):
                     _avanza(progress_callback, i / len(pagine) * 0.9, tr("Estrazione pagina {n}...", n=p))
                     out.insert_pdf(src, from_page=p - 1, to_page=p - 1)
+                posizioni = [(p - 1, i) for i, p in enumerate(pagine)]
+                _ripara_collegamenti(out, src, posizioni)
+                _metti_segnalibri(out, _segnalibri(src, dict(posizioni)))
                 out.save(output_target, garbage=3, deflate=True)
             finally:
                 out.close()
         else:
-            os.makedirs(output_target, exist_ok=True)
-            for i in range(total_pages):
-                _avanza(progress_callback, i / total_pages, tr("Salvataggio pagina {n} di {tot}...", n=i + 1, tot=total_pages))
-                out = pymupdf.open()
-                try:
-                    out.insert_pdf(src, from_page=i, to_page=i)
-                    out.save(os.path.join(output_target, f"{base_name}_{tr('pagina')}_{i + 1}.pdf"), garbage=3, deflate=True)
-                finally:
-                    out.close()
+            with _cartella_in_sicurezza(output_target) as provvisoria:
+                for i, nome in enumerate(nomi_pagine(input_path, total_pages, "pdf")):
+                    _avanza(progress_callback, i / total_pages, tr("Salvataggio pagina {n} di {tot}...", n=i + 1, tot=total_pages))
+                    out = pymupdf.open()
+                    try:
+                        out.insert_pdf(src, from_page=i, to_page=i)
+                        _metti_segnalibri(out, _segnalibri(src, {i: 0}))
+                        out.save(os.path.join(provvisoria, nome), garbage=3, deflate=True)
+                    finally:
+                        out.close()
     finally:
         src.close()
 
@@ -1328,11 +1535,37 @@ FORMATI_PAGINA = {
 }
 
 
-def _carica_immagine_corretta(path):
+def a_8_bit(img):
+    """Le immagini a 16 o 32 bit per punto riportate a 8: Pillow da solo le taglierebbe, e vengono bianche."""
+    if img.mode not in ("I", "F") and not img.mode.startswith("I;16"):
+        return img
+    import numpy as np
+    a = np.asarray(img, dtype=np.float64)
+    minimo, massimo = (float(a.min()), float(a.max())) if a.size else (0.0, 0.0)
+    if img.mode == "F" and massimo <= 1.0 and minimo >= 0:
+        a = a * 255
+    elif minimo >= 0 and massimo <= 255 and not img.mode.startswith("I;16"):
+        pass
+    elif minimo >= 0 and massimo <= 65535:
+        a = a / 257
+    else:
+        a = (a - minimo) * 255 / ((massimo - minimo) or 1)
+    return Image.fromarray(a.round().clip(0, 255).astype(np.uint8))
+
+
+def pagine_immagine(path):
+    """Quante pagine ha un'immagine: più di una solo per i TIFF (fax, scanner)."""
+    with Image.open(path) as img:
+        return getattr(img, "n_frames", 1) if img.format == "TIFF" else 1
+
+
+def _carica_immagine_corretta(path, pagina=0):
     """Apre un'immagine applicando la rotazione salvata dalla fotocamera (EXIF) e
     appiattendo la trasparenza su sfondo bianco."""
     img = Image.open(path)
-    img = ImageOps.exif_transpose(img)
+    if pagina:
+        img.seek(pagina)
+    img = a_8_bit(ImageOps.exif_transpose(img))
     if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
         img = img.convert("RGBA")
         sfondo = Image.new("RGB", img.size, (255, 255, 255))
@@ -1358,13 +1591,21 @@ def images_to_pdf(image_paths, output_path, orientation="auto", margin=0, page_s
     if not image_paths:
         raise PdfSuiteError(tr("Seleziona almeno un'immagine."))
     margine_pt = max(0.0, float(margin or 0)) * 72.0 / 25.4
-    total = len(image_paths)
+    pagine = []
+    for path in image_paths:
+        if not os.path.isfile(path):
+            raise PdfSuiteError(tr("File non trovato: {nome}", nome=os.path.basename(path)))
+        try:
+            pagine += [(path, n) for n in range(pagine_immagine(path))]
+        except Exception as e:
+            raise PdfSuiteError(tr("Impossibile leggere l'immagine '{nome}'.", nome=os.path.basename(path)) + f"\n({e})")
+    total = len(pagine)
     doc = pymupdf.open()
     try:
-        for idx, path in enumerate(image_paths):
+        for idx, (path, numero) in enumerate(pagine):
             _avanza(progress_callback, idx / total * 0.9, tr("Inserimento immagine {n} di {tot}...", n=idx + 1, tot=total))
             try:
-                img = _carica_immagine_corretta(path)
+                img = _carica_immagine_corretta(path, numero)
             except Exception as e:
                 raise PdfSuiteError(tr("Impossibile leggere l'immagine '{nome}'.", nome=os.path.basename(path)) + f"\n({e})")
 
@@ -1386,7 +1627,7 @@ def images_to_pdf(image_paths, output_path, orientation="auto", margin=0, page_s
                 raise PdfSuiteError(tr("Il margine è troppo grande per la pagina."))
 
             buf = io.BytesIO()
-            if path.lower().endswith((".jpg", ".jpeg")):
+            if path.lower().endswith((".jpg", ".jpeg", ".heic", ".heif")):
                 img.save(buf, "JPEG", quality=92)
             else:
                 img.save(buf, "PNG", optimize=True)
@@ -1401,20 +1642,18 @@ def images_to_pdf(image_paths, output_path, orientation="auto", margin=0, page_s
 
 def pdf_to_images(input_path, output_dir, img_format="png", dpi=150, progress_callback=None):
     """Estrae tutte le pagine di un PDF come immagini PNG o JPG."""
-    os.makedirs(output_dir, exist_ok=True)
     doc = _open_pdf(input_path)
     try:
         total_pages = len(doc)
-        base_name = _safe_stem(input_path)
         ext = "jpg" if img_format.lower() in ("jpg", "jpeg") else "png"
-        for idx, page in enumerate(doc):
-            _avanza(progress_callback, idx / total_pages, tr("Estrazione pagina {n} di {tot}...", n=idx + 1, tot=total_pages))
-            pix = page.get_pixmap(dpi=dpi)
-            out_file = os.path.join(output_dir, f"{base_name}_{tr('pagina')}_{idx + 1}.{ext}")
-            if ext == "jpg":
-                pix.save(out_file, jpg_quality=90)
-            else:
-                pix.save(out_file)
+        with _cartella_in_sicurezza(output_dir) as provvisoria:
+            for idx, nome in enumerate(nomi_pagine(input_path, total_pages, ext)):
+                _avanza(progress_callback, idx / total_pages, tr("Estrazione pagina {n} di {tot}...", n=idx + 1, tot=total_pages))
+                pix = doc[idx].get_pixmap(dpi=dpi)
+                if ext == "jpg":
+                    pix.save(os.path.join(provvisoria, nome), jpg_quality=90)
+                else:
+                    pix.save(os.path.join(provvisoria, nome))
     finally:
         doc.close()
     _avanza(progress_callback, 1.0, tr("Estratte {n} pagine!", n=total_pages))
@@ -1492,6 +1731,7 @@ def organize_pdf(pagine, output_path, progress_callback=None):
         raise PdfSuiteError(tr("Il documento conterrebbe solo pagine bianche: aggiungi almeno una pagina di un PDF."))
     out = pymupdf.open()
     sorgenti = {}
+    posizioni = {}          # {percorso: [(pagina di partenza, pagina nuova)]}
     totale = len(pagine)
     try:
         ultima = A4_PT
@@ -1510,12 +1750,18 @@ def organize_pdf(pagine, output_path, progress_callback=None):
                 if not 0 <= n < len(src):
                     raise PdfSuiteError(tr("La pagina {n} di '{nome}' non esiste.", n=n + 1, nome=os.path.basename(percorso)))
                 out.insert_pdf(src, from_page=n, to_page=n)
+                posizioni.setdefault(percorso, []).append((n, len(out) - 1))
                 rot = int(voce.get("rotazione", 0)) % 360
                 if rot:
                     pagina = out[-1]
                     pagina.set_rotation((pagina.rotation + rot) % 360)
             ultima = (out[-1].rect.width, out[-1].rect.height)
         _avanza(progress_callback, 0.93, tr("Scrittura del documento..."))
+        segnalibri = []
+        for percorso, coppie in posizioni.items():
+            _ripara_collegamenti(out, sorgenti[percorso], coppie)
+            segnalibri += _segnalibri(sorgenti[percorso], dict(reversed(coppie)))
+        _metti_segnalibri(out, segnalibri)
         out.save(output_path, garbage=3, deflate=True)
     finally:
         out.close()
@@ -1873,7 +2119,7 @@ def _spazi_normali_nei_font(doc, font_inseriti):
                 doc.update_stream(xref_mappa, nuova)
 
 
-def _scrivi_testo(page, el, m, font_inseriti=None):
+def _scrivi_testo(page, el, m, font_inseriti=None, rotazione=0):
     """Scrive un testo (anche su più righe) con linea di base, allineamento, sottolineato e opacità."""
     risorsa, file_font, f = risolvi_font(el)
     if file_font and font_inseriti is not None and (page.number, risorsa) not in font_inseriti:
@@ -1900,7 +2146,7 @@ def _scrivi_testo(page, el, m, font_inseriti=None):
         x = el["x"] + (blocco - larg) * allinea
         base_y = el["y"] + ascent * size + n * interlinea * size
         page.insert_text(pymupdf.Point(x, base_y) * m, riga, fontname=risorsa, fontsize=size, color=colore,
-                         rotate=page.rotation, fill_opacity=opacita, stroke_opacity=opacita)
+                         rotate=rotazione, fill_opacity=opacita, stroke_opacity=opacita)
         if el.get("sottolineato"):
             y_u = base_y + size * 0.12
             page.draw_line(pymupdf.Point(x, y_u) * m, pymupdf.Point(x + larg, y_u) * m, color=colore,
@@ -1920,7 +2166,7 @@ def area_da_togliere(el):
 def _immagine_con_opacita(percorso, opacita):
     """Restituisce i byte PNG dell'immagine (raddrizzata con EXIF) con l'opacità richiesta."""
     import io
-    img = ImageOps.exif_transpose(Image.open(percorso)).convert("RGBA")
+    img = a_8_bit(ImageOps.exif_transpose(Image.open(percorso))).convert("RGBA")
     if opacita < 1:
         alpha = img.getchannel("A").point(lambda a: int(a * opacita))
         img.putalpha(alpha)
@@ -1946,6 +2192,16 @@ def apply_edits(input_path, output_path, elementi, progress_callback=None):
     """
     doc = _open_pdf(input_path)
     try:
+        # Mentre si lavora le pagine stanno a rotazione 0 (su quelle anche ritagliate PyMuPDF metterebbe
+        # gli elementi nel posto sbagliato); la rotazione si rimette prima di salvare.
+        matrici, rotazioni = {}, {}
+        for pno in {int(el["page"]) for el in elementi}:
+            if 0 <= pno < len(doc):
+                page = doc[pno]
+                matrici[pno], rotazioni[pno] = pymupdf.Matrix(page.derotation_matrix), page.rotation
+                if page.rotation:
+                    page.set_rotation(0)
+
         # 1) Prima si tolgono i testi originali da sostituire (redazione: solo il testo,
         #    grafica e immagini restano), pagina per pagina.
         da_sostituire = {}
@@ -1954,7 +2210,7 @@ def apply_edits(input_path, output_path, elementi, progress_callback=None):
                 da_sostituire.setdefault(int(el["page"]), []).append(el)
         for pno, lista in da_sostituire.items():
             page = doc[pno]
-            m = page.derotation_matrix
+            m = matrici[pno]
             for el in lista:
                 r = area_da_togliere(el) * m
                 r.normalize()
@@ -1972,7 +2228,7 @@ def apply_edits(input_path, output_path, elementi, progress_callback=None):
             if not 0 <= pno < len(doc):
                 continue
             page = doc[pno]
-            m = page.derotation_matrix
+            m, rotazione = matrici[pno], rotazioni[pno]
             tipo = el["tipo"]
             colore = _colore_pdf(el.get("colore", "#000000"))
             spessore = float(el.get("spessore", 2))
@@ -1980,7 +2236,7 @@ def apply_edits(input_path, output_path, elementi, progress_callback=None):
 
             if tipo in ("testo", "sostituisci"):
                 if el.get("testo", "").strip():
-                    _scrivi_testo(page, el, m, font_inseriti)
+                    _scrivi_testo(page, el, m, font_inseriti, rotazione)
                 continue
 
             if tipo in ("immagine", "rettangolo", "ellisse", "cancella"):
@@ -1989,7 +2245,7 @@ def apply_edits(input_path, output_path, elementi, progress_callback=None):
 
             if tipo == "immagine":
                 page.insert_image(rect, stream=_immagine_con_opacita(el["percorso"], opacita),
-                                  keep_proportion=False, rotate=page.rotation)
+                                  keep_proportion=False, rotate=rotazione)
 
             elif tipo in ("rettangolo", "ellisse", "cancella"):
                 shape = page.new_shape()
@@ -2022,6 +2278,9 @@ def apply_edits(input_path, output_path, elementi, progress_callback=None):
                              stroke_opacity=opacita)
                 shape.commit()
 
+        for pno, rotazione in rotazioni.items():
+            if rotazione:
+                doc[pno].set_rotation(rotazione)
         if font_inseriti:
             try:
                 doc.subset_fonts()  # incorpora solo i caratteri usati: file più piccolo
@@ -2367,10 +2626,79 @@ def _ridisegna_scansione(page, angolo=0.0, colore="originale"):
     page.insert_image(page.rect, stream=buf.getvalue())
 
 
-def _strato_testo_ocr(page, lingua, tessdata, dpi=300):
+def _senza_griglie(pix, dpi):
+    """
+    Tesseract salta quasi per intero le tabelle con le linee, scambiandole per figure. Qui le linee delle
+    griglie si cancellano dall'immagine da leggere (la pagina non cambia).
+    Restituisce (immagine, linee): le linee sono (x0, y0, x1, y1) in punti.
+    """
+    import cv2
+    import numpy as np
+    try:
+        if pix.alpha or pix.colorspace is None or pix.colorspace.n not in (1, 3):
+            return pix, []
+        img = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, pix.n).copy()
+        grigio = img[:, :, 0] if pix.n == 1 else cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+        scuro = cv2.adaptiveThreshold(grigio, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV,
+                                      int(dpi / 12) * 2 + 1, 12)
+        spesso = max(5, round(dpi / 25))           # oltre 3 punti circa è una fascia, non una linea
+
+        def cerca(nucleo, nucleo_spesso):
+            lunghe = cv2.morphologyEx(scuro, cv2.MORPH_OPEN, np.ones(nucleo, np.uint8))
+            return cv2.subtract(lunghe, cv2.morphologyEx(lunghe, cv2.MORPH_OPEN, np.ones(nucleo_spesso, np.uint8)))
+
+        orizzontali = cerca((1, int(dpi * 0.5)), (spesso, 1))
+        verticali = cerca((int(dpi * 0.15), 1), (1, spesso))
+        insieme = cv2.dilate(cv2.bitwise_or(orizzontali, verticali), np.ones((5, 5), np.uint8))
+        quanti, zone, misure, _ = cv2.connectedComponentsWithStats(insieme)
+        maschera = np.zeros_like(scuro)
+        linee = []
+        for n in range(1, quanti):
+            x, y, w, h = misure[n][:4]
+            if w < dpi * 0.5 or h < dpi * 0.15:
+                continue
+            zona = zone[y:y + h, x:x + w] == n
+            pezzi = []
+            for strato, lungo in ((orizzontali, 2), (verticali, 3)):
+                parte = np.where(zona, strato[y:y + h, x:x + w], 0).astype(np.uint8)
+                # i tratti interrotti della stessa linea si riuniscono
+                parte = cv2.morphologyEx(parte, cv2.MORPH_CLOSE, np.ones((1, 9) if lungo == 2 else (9, 1), np.uint8))
+                _, _, st, _ = cv2.connectedComponentsWithStats(parte)
+                pezzi.append([tuple(int(v) for v in s[:4]) for s in st[1:]
+                              if s[lungo] >= (dpi * 0.5 if lungo == 2 else dpi * 0.15)])
+            # una griglia ha almeno due linee per verso: così non si toccano le lettere e le sottolineature
+            if len(pezzi[0]) < 2 or len(pezzi[1]) < 2:
+                continue
+            maschera[y:y + h, x:x + w][zona & (insieme[y:y + h, x:x + w] > 0)] = 255
+            if len(pezzi[0]) + len(pezzi[1]) < 5:
+                continue                      # un riquadro solo: si legge dentro, ma non è una tabella
+            k = 72 / dpi
+            linee += [((x + a) * k, (y + b + d / 2) * k, (x + a + c) * k, (y + b + d / 2) * k) for a, b, c, d in pezzi[0]]
+            linee += [((x + a + c / 2) * k, (y + b) * k, (x + a + c / 2) * k, (y + b + d) * k) for a, b, c, d in pezzi[1]]
+        if not maschera.any():
+            return pix, []
+        # ogni punto cancellato prende il colore più chiaro lì intorno, cioè quello del foglio
+        fondo = cv2.dilate(img, np.ones((spesso * 2 + 1, spesso * 2 + 1), np.uint8)).reshape(img.shape)
+        img[maschera > 0] = fondo[maschera > 0]
+        return pymupdf.Pixmap(pix.colorspace, pix.width, pix.height, img.tobytes(), False), linee
+    except Exception:
+        logger.warning("Linee delle tabelle non tolte", exc_info=True)
+        return pix, []
+
+
+def _disegna_griglia(page, linee):
+    """Rimette sulla pagina le linee delle tabelle, come disegno: così find_tables le riconosce."""
+    for x0, y0, x1, y1 in linee:
+        page.draw_line(pymupdf.Point(x0, y0), pymupdf.Point(x1, y1), width=0.5)
+
+
+def _strato_testo_ocr(page, lingua, tessdata, dpi=300, linee=None):
     """Esegue l'OCR della pagina e restituisce un PDF di una pagina che contiene SOLO
-    il testo invisibile (l'immagine creata da Tesseract viene tolta)."""
-    pix = page.get_pixmap(dpi=dpi, annots=False)
+    il testo invisibile (l'immagine creata da Tesseract viene tolta).
+    Se 'linee' è una lista, ci aggiunge le linee delle tabelle trovate (vedi _senza_griglie)."""
+    pix, trovate = _senza_griglie(page.get_pixmap(dpi=dpi, annots=False), dpi)
+    if linee is not None:
+        linee += trovate
     pix.set_dpi(dpi, dpi)
     dati = pix.pdfocr_tobytes(compress=True, language=lingua, tessdata=tessdata)
     ocr = pymupdf.open("pdf", dati)
@@ -2384,13 +2712,14 @@ def _strato_testo_ocr(page, lingua, tessdata, dpi=300):
 
 @_scrive_in_sicurezza()
 def ocr_pdf(input_path, output_path, lingue=("ita",), rotazione_auto=True, raddrizza=True,
-            colore="originale", progress_callback=None):
+            colore="originale", progress_callback=None, griglie=False):
     """
     Rende ricercabile e selezionabile un PDF scansionato, lasciandolo identico all'originale.
     - lingue: codici Tesseract (es. ["ita", "eng"]), usati insieme;
     - rotazione_auto: gira le pagine messe di traverso o sottosopra;
     - raddrizza: corregge le scansioni inclinate (solo pagine scansionate);
-    - colore: "originale", "bn" (bianco e nero) o "grigi" (solo pagine scansionate).
+    - colore: "originale", "bn" (bianco e nero) o "grigi" (solo pagine scansionate);
+    - griglie: ridisegna le linee delle tabelle, per chi poi deve riconoscerle (PDF in Excel).
     Le pagine che contengono già testo vengono lasciate come sono.
     Restituisce un dizionario con il riepilogo.
     """
@@ -2416,30 +2745,33 @@ def ocr_pdf(input_path, output_path, lingue=("ita",), rotazione_auto=True, raddr
                 continue  # pagina bianca: niente da riconoscere
 
             messaggio = tr("Riconoscimento del testo: pagina {n} di {tot}...", n=i + 1, tot=totale)
-            if page.rotation:
-                page.remove_rotation()
+            _raddrizza_pagina(page)
             if rotazione_auto:
                 giro = rileva_rotazione(page, lingua, tessdata, progress_callback, base, messaggio)
                 if giro:
                     page.set_rotation(giro)
-                    page.remove_rotation()
+                    _raddrizza_pagina(page)
                     esito["ruotate"] += 1
             _avanza(progress_callback, base, messaggio)   # qui si può annullare
             if scansione:
                 angolo = rileva_inclinazione(page) if raddrizza else 0.0
                 _avanza(progress_callback, base, messaggio)
-                if angolo or colore != "originale":
-                    _ridisegna_scansione(page, angolo, colore)
-                    if angolo:
-                        esito["raddrizzate"] += 1
+                if angolo:
+                    _ridisegna_scansione(page, angolo)
+                    esito["raddrizzate"] += 1
 
             _avanza(progress_callback, base + 0.5 * 0.92 / totale,
                     tr("Riconoscimento del testo: pagina {n} di {tot}...", n=i + 1, tot=totale))
-            ocr = _strato_testo_ocr(page, lingua, tessdata)
+            linee = []
+            ocr = _strato_testo_ocr(page, lingua, tessdata, linee=linee)      # sui colori veri: in bianco e nero si perde testo
+            if scansione and colore != "originale":
+                _ridisegna_scansione(page, 0.0, colore)
             try:
                 parole = len(ocr[0].get_text("words"))
                 if parole:
                     page.show_pdf_page(page.rect, ocr, 0, overlay=True)
+                    if griglie:
+                        _disegna_griglia(page, linee)
                     esito["riconosciute"] += 1
                     esito["parole"] += parole
             finally:

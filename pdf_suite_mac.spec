@@ -14,7 +14,7 @@ datas += collect_data_files('tkinterdnd2')
 datas += collect_data_files('pptx')
 datas += collect_data_files('docx')
 
-hiddenimports = ['customtkinter', 'pdf2docx', 'pymupdf', 'docx', 'PIL', 'PIL.ImageTk', 'tkinterdnd2', 'pop_stile', 'lingua', 'traduzioni_en',
+hiddenimports = ['customtkinter', 'pdf2docx', 'pymupdf', 'docx', 'PIL', 'PIL.ImageTk', 'pillow_heif', 'tkinterdnd2', 'pop_stile', 'lingua', 'traduzioni_en',
                  'pdf_traduci', 'lingue_traduzione', 'ctranslate2', 'sentencepiece',
                  'pdf_office', 'pptx', 'openpyxl', 'fontTools.ttLib',
                  'pdf_scansiona', 'pdf_scansiona_ui', 'cv2']

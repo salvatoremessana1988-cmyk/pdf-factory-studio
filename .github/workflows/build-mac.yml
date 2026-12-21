@@ -2,10 +2,9 @@
 # (pagina "Actions" del repository -> ultima esecuzione -> sezione "Artifacts").
 name: Build Mac
 
+# Versione Mac in pausa: la compilazione parte solo a mano
+# (Actions -> Build Mac -> "Run workflow").
 on:
-  push:
-    branches: [main]
-    tags: ['v*']
   workflow_dispatch:
 
 jobs:
