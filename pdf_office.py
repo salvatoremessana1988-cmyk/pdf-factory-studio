@@ -203,39 +203,90 @@ def pdf_to_pptx(input_path, output_path, progress_callback=None):
 # PDF IN EXCEL
 # =========================================================================
 
-_RE_NUMERO = re.compile(r"^(?P<neg>[-−–]|\()?\s*(?P<val>\d[\d.,' ]*\d|\d)\s*\)?$")
+_RE_NUMERO = re.compile(r"^(?P<neg>[-−–]|\()?\s*(?P<val>\d(?:[\d.,'’ ]*\d)?)\s*(?P<chiusa>\))?$")
 _SIMBOLI_VALUTA = "€$£"
+_RE_ILLEGALI = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f]")      # caratteri che un file Excel non accetta
 
 
-def valore_cella(testo):
-    """
-    Trasforma il testo di una cella nel valore giusto per Excel.
-    Restituisce (valore, formato_numero) - formato None per il testo.
-    '1.234,56' -> 1234.56 ; '12%' -> 0.12 ; '(50)' -> -50 ; '007' resta testo.
-    """
-    if testo is None:
-        return None, None
-    t = " ".join(str(testo).split())
-    if not t:
-        return None, None
-    grezzo = t
-    valuta = ""
+def _parti_numero(testo):
+    """(segno, numero com'è scritto, simbolo di valuta, percento) oppure None se non è un numero."""
+    t, valuta = testo, ""
     for simbolo in _SIMBOLI_VALUTA:
         if simbolo in t:
             valuta = simbolo
-            t = t.replace(simbolo, "").strip()
+            t = t.replace(simbolo, "", 1).strip()
     percento = t.endswith("%")
     if percento:
         t = t[:-1].strip()
     m = _RE_NUMERO.match(t)
-    if not m or (m.group("neg") == "(" and not t.endswith(")")):
+    if not m or (m.group("neg") == "(") != bool(m.group("chiusa")):
+        return None
+    return m.group("neg"), m.group("val").replace("’", "'"), valuta, percento
+
+
+def stile_numeri(testi):
+    """Come sono scritti i numeri del documento: "it" (1.234,56), "en" (1,234.56) o None se non si capisce.
+    Contano solo quelli scritti in un modo che non lascia dubbi."""
+    voti = {"it": 0, "en": 0}
+    for testo in testi:
+        parti = _parti_numero(" ".join(str(testo or "").split()))
+        if not parti:
+            continue
+        v = re.sub(r"[' ]", "", parti[1])
+        for stile, mil, dec in (("it", ".", ","), ("en", ",", ".")):
+            certo = (r"(\d{1,3}(\%s\d{3})+\%s\d+" % (mil, dec)               # 1.234,56
+                     + r"|\d{1,3}(\%s\d{3}){2,}" % mil                       # 1.234.567
+                     + r"|0\%s\d+|\d+\%s(\d{1,2}|\d{4,}))" % (dec, dec))   # 0,125 ; 12,5
+            if re.fullmatch(certo, v):
+                voti[stile] += 1
+    if voti["it"] == voti["en"]:
+        return None
+    return max(voti, key=voti.get)
+
+
+def valore_cella(testo, stile=None):
+    """
+    Trasforma il testo di una cella nel valore giusto per Excel.
+    Restituisce (valore, formato_numero) - formato None per il testo.
+    '1.234,56' -> 1234.56 ; '12%' -> 0.12 ; '(50)' -> -50 ; '007' resta testo.
+    'stile' ("it" o "en", vedi stile_numeri) decide i casi dubbi come "1.500" e "1,500";
+    senza, vale l'uso della lingua dell'app.
+    """
+    if testo is None:
+        return None, None
+    grezzo = " ".join(_RE_ILLEGALI.sub("", str(testo)).split())
+    if not grezzo:
+        return None, None
+    parti = _parti_numero(grezzo)
+    if not parti:
         return grezzo, None
-    v = m.group("val").replace(" ", "").replace("'", ".")
-    cifre = re.sub(r"\D", "", v)
-    if len(cifre) > 15 or (len(cifre) > 1 and cifre[0] == "0" and not re.match(r"^0[.,]", v)):
-        return grezzo, None          # codici, numeri di telefono, IBAN...
+    negativo, v, valuta, percento = parti
+    if stile not in ("it", "en"):
+        import lingua
+        stile = "it" if lingua.LINGUA == "it" else "en"
+    if valuta in ("$", "£"):
+        stile = "en"                 # dollari e sterline si scrivono 1,200.50
     migliaia = False
-    if "." in v and "," in v:
+    for sep in " '":                 # "1 234 567" e "1'234": solo a gruppi di tre, altrimenti non è un numero
+        if sep in v:
+            m = re.fullmatch(r"(\d{1,3}(?:%s\d{3})+)([.,]\d+)?" % sep, v)
+            if not m:
+                return grezzo, None
+            if sep == " " and not m.group(2) and not valuta and re.fullmatch(r"\d{3} \d{3} \d{3}", v):
+                return grezzo, None  # più probabile un telefono o un codice
+            v = m.group(1).replace(sep, "") + (m.group(2) or "").replace(",", ".")
+            migliaia, stile = True, "en"
+            if m.group(2):           # la parte decimale è già chiara
+                intero, decimali = v.split(".")
+            else:
+                intero, decimali = v, ""
+            break
+    cifre = re.sub(r"\D", "", v)
+    if len(cifre) > 15 or (len(cifre) > 1 and cifre[0] == "0" and not re.match(r"^0[.,]\d+$", v)):
+        return grezzo, None          # codici, numeri di telefono, IBAN...
+    if migliaia:
+        pass
+    elif "." in v and "," in v:
         dec = "," if v.rfind(",") > v.rfind(".") else "."
         mil = "." if dec == "," else ","
         if not re.fullmatch(r"\d{1,3}(\%s\d{3})*\%s\d+" % (mil, dec), v):
@@ -250,17 +301,15 @@ def valore_cella(testo):
             if not re.fullmatch(r"\d{1,3}(\%s\d{3})+" % sep, v):
                 return grezzo, None
             intero, decimali, migliaia = v.replace(sep, ""), "", True
-        elif sep == "." and len(parti[1]) == 3 and not valuta and not percento:
-            intero, decimali, migliaia = parti[0] + parti[1], "", True    # "1.500" = millecinquecento
+        elif (len(parti[1]) == 3 and len(parti[0]) <= 3 and parti[0] != "0" and not percento
+              and sep == ("." if stile == "it" else ",")):
+            intero, decimali, migliaia = parti[0] + parti[1], "", True    # in italiano "1.500" è millecinquecento
         else:
             intero, decimali = parti
     else:
         intero, decimali = v, ""
-    try:
-        numero = float(f"{intero}.{decimali}") if decimali else int(intero)
-    except ValueError:
-        return grezzo, None
-    if m.group("neg"):
+    numero = float(f"{intero}.{decimali}") if decimali else int(intero)
+    if negativo:
         numero = -numero
     formato = ("#,##0" if (migliaia or valuta) else "0") + ("." + "0" * len(decimali) if decimali else "")
     if percento:
@@ -269,6 +318,20 @@ def valore_cella(testo):
     elif valuta:
         formato = (formato + " " + valuta) if valuta == "€" else (valuta + formato)
     return numero, formato
+
+
+def _scrivi_cella(foglio, riga, colonna, testo, stile):
+    """Scrive il testo come numero o come testo (mai come formula, anche se inizia con "=").
+    Restituisce la cella, o None se non c'è niente da scrivere."""
+    valore, formato = valore_cella(testo, stile)
+    if valore is None:
+        return None
+    cella = foglio.cell(row=riga, column=colonna, value=valore)
+    if isinstance(valore, str):
+        cella.data_type = "s"
+    if formato:
+        cella.number_format = formato
+    return cella
 
 
 def _segmenti_riga(spans):
@@ -430,7 +493,7 @@ def pdf_to_excel(input_path, output_path, un_foglio_per_pagina=True, progress_ca
     from openpyxl.utils import get_column_letter
 
     _avanza(progress_callback, 0.02, tr("Apertura del PDF..."))
-    doc = pdf_engine._open_pdf(input_path)
+    doc = pdf_engine._pdf_senza_rotazioni(pdf_engine._open_pdf(input_path))
     temporanea = None
     pagine_ocr = 0
     try:
@@ -449,7 +512,7 @@ def pdf_to_excel(input_path, output_path, un_foglio_per_pagina=True, progress_ca
             def cb_ocr(v, msg):
                 _avanza(progress_callback, 0.02 + v * peso_ocr, msg)
             pdf_engine.ocr_pdf(input_path, letto, lingue=lingue, rotazione_auto=True, raddrizza=True,
-                               progress_callback=cb_ocr)
+                               progress_callback=cb_ocr, griglie=True)
             doc.close()
             doc = pdf_engine._open_pdf(letto)
             pagine_ocr = len(da_ocr)
@@ -469,10 +532,14 @@ def pdf_to_excel(input_path, output_path, un_foglio_per_pagina=True, progress_ca
                 ws.column_dimensions[get_column_letter(col)].width = max(8, min(60, w * 1.1 + 2))
             larghezze.clear()
 
+        contenuti = []
         for pno in range(totale):
             _avanza(progress_callback, 0.02 + peso_ocr + (0.93 - peso_ocr) * pno / totale,
                     tr("Lettura delle tabelle: pagina {n} di {tot}...", n=pno + 1, tot=totale))
-            righe = contenuto_pagina_excel(doc[pno], da_ocr=pno in da_ocr)
+            contenuti.append(contenuto_pagina_excel(doc[pno], da_ocr=pno in da_ocr))
+        # I casi dubbi ("1.500") si decidono guardando come sono scritti gli altri numeri del documento
+        stile = stile_numeri(t for righe in contenuti for r in righe if r for t in r["celle"])
+        for pno, righe in enumerate(contenuti):
             if un_foglio_per_pagina or foglio is None:
                 if foglio is not None:
                     chiudi_foglio(foglio)
@@ -486,19 +553,16 @@ def pdf_to_excel(input_path, output_path, un_foglio_per_pagina=True, progress_ca
                     riga_excel += 1
                     continue
                 for c, testo in enumerate(r["celle"], start=1):
-                    valore, formato = valore_cella(testo)
                     if r["tabella"]:
                         cella = foglio.cell(row=riga_excel, column=c)
                         cella.border = bordo
                         cella.alignment = Alignment(vertical="top", wrap_text=bool(testo) and len(testo) > 40)
                         if r["intestazione"]:
                             cella.fill = grigio
-                    if valore is None:
+                    cella = _scrivi_cella(foglio, riga_excel, c, testo, stile)
+                    if cella is None:
                         continue
-                    cella = foglio.cell(row=riga_excel, column=c, value=valore)
                     celle_scritte += 1
-                    if formato:
-                        cella.number_format = formato
                     if r["grassetto"] or r["intestazione"]:
                         cella.font = Font(bold=True)
                     lung = min(len(str(testo)), 45) if r["tabella"] else min(len(str(testo)), 60)
@@ -531,36 +595,53 @@ _NOMI_PROGRAMMI = {"powerpoint": "Microsoft PowerPoint", "excel": "Microsoft Exc
 # Script PowerShell che usano Office senza mostrarlo. Percorsi passati con variabili d'ambiente
 # (niente problemi con apostrofi e spazi nei nomi dei file). Office viene chiuso solo se
 # l'ha aperto lo script: i documenti già aperti dall'utente restano dove sono.
-_SCRIPT_OFFICE = {
-    "powerpoint": r"""
+# In PFS_PID lo script scrive i numeri dei processi di Office che ha fatto partire (riga vuota se ha
+# usato un programma già aperto): servono per chiuderli se si preme Annulla.
+# La password finta fa fallire subito i file protetti: senza, Office la chiederebbe in una finestra invisibile.
+_SCRIPT_AVVIO = r"""
 $ErrorActionPreference = 'Stop'
-$app = New-Object -ComObject PowerPoint.Application
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$prima = @(Get-Process -Name '%(processo)s' -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+$app = New-Object -ComObject %(progid)s
+$nuovi = @(Get-Process -Name '%(processo)s' -ErrorAction SilentlyContinue | Where-Object { $prima -notcontains $_.Id } | ForEach-Object { $_.Id })
+[IO.File]::WriteAllText($env:PFS_PID + '.tmp', ($nuovi -join ','))
+[IO.File]::Move($env:PFS_PID + '.tmp', $env:PFS_PID)
+"""
+_PROCESSI = {"powerpoint": "POWERPNT", "excel": "EXCEL", "word": "WINWORD"}
+_SCRIPT_LAVORO = {
+    "powerpoint": r"""
 $giaAperti = $app.Presentations.Count
-$pres = $app.Presentations.Open($env:PFS_IN, -1, 0, 0)
-try { $pres.SaveAs($env:PFS_OUT, 32) } finally { $pres.Close() }
-if ($giaAperti -eq 0) { $app.Quit() }
+try {
+    $pres = $app.Presentations.Open($env:PFS_IN, -1, 0, 0)
+    try { $pres.SaveAs($env:PFS_OUT, 32) } finally { $pres.Close() }
+} finally { if ($giaAperti -eq 0 -and $app.Presentations.Count -eq 0) { $app.Quit() } }
 """,
     "excel": r"""
-$ErrorActionPreference = 'Stop'
-$app = New-Object -ComObject Excel.Application
-$app.Visible = $false
-$app.DisplayAlerts = $false
-$app.AskToUpdateLinks = $false
-$wb = $app.Workbooks.Open($env:PFS_IN, 0, $true)
-try { $wb.ExportAsFixedFormat(0, $env:PFS_OUT) } finally { $wb.Close($false) }
-if ($app.Workbooks.Count -eq 0) { $app.Quit() }
+$giaAperti = $app.Workbooks.Count
+try {
+    $app.Visible = $false
+    $app.DisplayAlerts = $false
+    $app.AskToUpdateLinks = $false
+    $app.AutomationSecurity = 3
+    $wb = $app.Workbooks.Open($env:PFS_IN, 0, $true, 5, 'pfs-nessuna', 'pfs-nessuna', $true)
+    try { $wb.ExportAsFixedFormat(0, $env:PFS_OUT) } finally { $wb.Close($false) }
+} finally { if ($giaAperti -eq 0 -and $app.Workbooks.Count -eq 0) { $app.Quit() } }
 """,
     "word": r"""
-$ErrorActionPreference = 'Stop'
-$app = New-Object -ComObject Word.Application
-$app.Visible = $false
-$app.DisplayAlerts = 0
 $giaAperti = $app.Documents.Count
-$doc = $app.Documents.Open($env:PFS_IN, $false, $true, $false)
-try { $doc.ExportAsFixedFormat($env:PFS_OUT, 17) } finally { $doc.Close(0) }
-if ($giaAperti -eq 0) { $app.Quit() }
+try {
+    $app.Visible = $false
+    $app.DisplayAlerts = 0
+    $app.AutomationSecurity = 3
+    $doc = $app.Documents.Open($env:PFS_IN, $false, $true, $false, 'pfs-nessuna')
+    try { $doc.ExportAsFixedFormat($env:PFS_OUT, 17) } finally { $doc.Close(0) }
+} finally { if ($giaAperti -eq 0 -and $app.Documents.Count -eq 0) { $app.Quit() } }
 """,
 }
+
+
+def _script_office(tipo):
+    return _SCRIPT_AVVIO % {"processo": _PROCESSI[tipo], "progid": _PROGID[tipo]} + _SCRIPT_LAVORO[tipo]
 
 
 def office_installato(tipo):
@@ -607,39 +688,118 @@ def motore_per(percorso):
     return None, None
 
 
-def _esegui_attendendo(cmd, env, progress_callback, inizio, messaggio, timeout=300):
-    """Avvia un programma esterno e aspetta che finisca, controllando il tasto Annulla."""
-    opzioni = {}
+_SENZA_FINESTRA = {"creationflags": 0x08000000} if sys.platform == "win32" else {}     # niente finestra nera
+
+
+def _chiudi_processo(proc):
+    """Ferma un programma avviato da noi insieme a quelli che ha aperto lui (soffice.exe -> soffice.bin)."""
     if sys.platform == "win32":
-        opzioni["creationflags"] = 0x08000000     # CREATE_NO_WINDOW: nessuna finestra nera
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, **_SENZA_FINESTRA)
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait()
+
+
+def _esegui_attendendo(cmd, env, progress_callback, inizio, messaggio, timeout=300, interrompi=_chiudi_processo):
+    """Avvia un programma esterno e aspetta che finisca, controllando il tasto Annulla.
+    Con Annulla, o se non risponde in tempo, 'interrompi(proc)' lo ferma."""
     proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            stdin=subprocess.DEVNULL, **opzioni)
+                            stdin=subprocess.DEVNULL, **_SENZA_FINESTRA)
     partenza = time.monotonic()
     try:
-        while proc.poll() is None:
+        while True:
             trascorso = time.monotonic() - partenza
             if trascorso > timeout:
                 raise TimeoutError(f"{cmd[0]} non ha risposto entro {timeout} secondi")
             # La barra avanza piano mentre il programma lavora (non sappiamo quanto manca)
             _avanza(progress_callback, inizio + (0.9 - inizio) * (1 - 1 / (1 + trascorso / 8)), messaggio)
-            time.sleep(0.25)
+            try:
+                out, err = proc.communicate(timeout=0.25)
+                break
+            except subprocess.TimeoutExpired:
+                pass
     except BaseException:
-        proc.kill()
-        proc.wait()
+        interrompi(proc)
         raise
-    out, err = proc.communicate()
     return proc.returncode, (out or b"").decode(errors="replace"), (err or b"").decode(errors="replace")
 
 
-def _con_office(tipo, input_path, output_path, progress_callback):
-    env = dict(os.environ, PFS_IN=os.path.abspath(input_path), PFS_OUT=os.path.abspath(output_path))
-    cmd = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-           "-Command", _SCRIPT_OFFICE[tipo]]
-    codice, out, err = _esegui_attendendo(
-        cmd, env, progress_callback, 0.1,
-        tr("Conversione con {programma}...", programma=_NOMI_PROGRAMMI[tipo]), timeout=300)
-    if codice != 0 or not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
-        raise RuntimeError(f"Office ha restituito {codice}: {err.strip()[:500]}")
+# Chiude un processo solo se è davvero l'Office avviato da noi: ha ancora quel nome, è partito
+# per un altro programma ("Embedding") e non ha finestre, cioè l'utente non lo sta usando.
+_SCRIPT_CHIUDI = r"""
+foreach ($id in $env:PFS_IDS.Split(',')) {
+    $c = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction SilentlyContinue
+    $p = Get-Process -Id $id -ErrorAction SilentlyContinue
+    if ($c -and $p -and $p.ProcessName -eq $env:PFS_NOME -and $c.CommandLine -match 'Embedding' -and -not $p.MainWindowTitle) {
+        Stop-Process -Id $id -Force
+        Wait-Process -Id $id -Timeout 10 -ErrorAction SilentlyContinue
+    }
+}
+"""
+
+
+def _powershell(script):
+    return ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]
+
+
+def _chiudi_office_avviato(tipo, file_pid):
+    """Chiude l'Office nascosto che lo script ha fatto partire, se è ancora lì."""
+    ids = ""
+    if os.path.isfile(file_pid):
+        with open(file_pid, encoding="utf-8-sig") as f:
+            ids = f.read().strip()
+    if re.fullmatch(r"\d+(,\d+)*", ids):
+        subprocess.run(_powershell(_SCRIPT_CHIUDI), env=dict(os.environ, PFS_IDS=ids, PFS_NOME=_PROCESSI[tipo]),
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=60, **_SENZA_FINESTRA)
+
+
+def _ferma_office(proc, tipo, file_pid, cartella):
+    """Dopo Annulla: chiude l'Office nascosto avviato per la conversione e butta i file provvisori.
+    Se invece è il programma che l'utente aveva già aperto, si lascia finire lo script da solo."""
+    try:
+        limite = time.monotonic() + 60
+        while not os.path.isfile(file_pid) and proc.poll() is None and time.monotonic() < limite:
+            time.sleep(0.1)            # Office sta ancora partendo: senza il suo numero resterebbe aperto
+        if os.path.isfile(file_pid) and not os.path.getsize(file_pid):
+            try:
+                proc.wait(timeout=120)
+            except subprocess.TimeoutExpired:
+                pass
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        _chiudi_office_avviato(tipo, file_pid)
+    except Exception:
+        logger.warning("Chiusura di Office dopo Annulla non riuscita", exc_info=True)
+    finally:
+        shutil.rmtree(cartella, ignore_errors=True)
+
+
+def _con_office(tipo, input_path, output_path, progress_callback, timeout=300):
+    import threading
+    cartella = tempfile.mkdtemp(prefix="pdfsuite_office_")
+    uscita, file_pid = os.path.join(cartella, "uscita.pdf"), os.path.join(cartella, "pid.txt")
+    fermato = False
+
+    def interrompi(proc):
+        # in un thread a parte: Annulla risponde subito anche se Office ci mette un po' a chiudersi
+        nonlocal fermato
+        fermato = True
+        threading.Thread(target=_ferma_office, args=(proc, tipo, file_pid, cartella), name="chiudi-office").start()
+    try:
+        env = dict(os.environ, PFS_IN=os.path.abspath(input_path), PFS_OUT=uscita, PFS_PID=file_pid)
+        codice, out, err = _esegui_attendendo(
+            _powershell(_script_office(tipo)), env, progress_callback, 0.1,
+            tr("Conversione con {programma}...", programma=_NOMI_PROGRAMMI[tipo]), timeout, interrompi)
+        if codice != 0 or not os.path.isfile(uscita) or os.path.getsize(uscita) == 0:
+            _chiudi_office_avviato(tipo, file_pid)
+            raise RuntimeError(f"Office ha restituito {codice}: {err.strip()[:500]}")
+        shutil.copyfile(uscita, output_path)
+    finally:
+        if not fermato:
+            shutil.rmtree(cartella, ignore_errors=True)
 
 
 def _con_libreoffice(soffice, input_path, output_path, progress_callback):
@@ -679,6 +839,47 @@ def office_to_pdf(input_path, output_path, progress_callback=None, motori=("offi
         raise PdfSuiteError(tr("File non trovato: {nome}", nome=os.path.basename(input_path)))
     estensione = os.path.splitext(input_path)[1].lower()
     _avanza(progress_callback, 0.03, tr("Preparazione..."))
+    if ha_password(input_path):
+        raise PdfSuiteError(tr(_AVVISO_PASSWORD))
+    if estensione != ".csv":
+        return _converti_office(tipo, estensione, input_path, output_path, progress_callback, motori)
+    # Un CSV aperto direttamente da Excel avrebbe accenti rotti e date "########": prima diventa un .xlsx
+    cartella = tempfile.mkdtemp(prefix="pdfsuite_csv_")
+    try:
+        foglio = os.path.join(cartella, "dati.xlsx")
+        _csv_in_cartella(input_path).save(foglio)
+        return _converti_office(tipo, ".xlsx", foglio, output_path, progress_callback, motori)
+    finally:
+        shutil.rmtree(cartella, ignore_errors=True)
+
+
+_AVVISO_PASSWORD = "Il file è protetto da password: aprilo, togli la password e riprova."
+
+
+def ha_password(percorso):
+    """True se il file Office o OpenDocument è cifrato (si apre solo con la password).
+    I vecchi .doc e .xls non sempre si riconoscono qui: per quelli risponde Office."""
+    import mmap
+    import zipfile
+    try:
+        with open(percorso, "rb") as f:
+            inizio = f.read(8)
+            if inizio == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":       # contenitore dei vecchi formati
+                segni = ["EncryptedPackage".encode("utf-16-le")]
+                if percorso.lower().endswith((".ppt", ".pps")):
+                    # l'intestazione di un .ppt cifrato (CurrentUserAtom) ha un valore diverso dal solito
+                    segni += ["EncryptedSummary".encode("utf-16-le"), b"\x14\x00\x00\x00\xdf\xc4\xd1\xf3"]
+                with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as dati:
+                    return any(dati.find(segno) >= 0 for segno in segni)
+        if inizio[:2] == b"PK" and percorso.lower().endswith((".odt", ".ods", ".odp")):
+            with zipfile.ZipFile(percorso) as z:
+                return b"encryption-data" in z.read("META-INF/manifest.xml")
+    except Exception:
+        logger.warning("Controllo della password non riuscito: %s", percorso, exc_info=True)
+    return False
+
+
+def _converti_office(tipo, estensione, input_path, output_path, progress_callback, motori):
     errori = []
     for motore in motori:
         try:
@@ -703,6 +904,8 @@ def office_to_pdf(input_path, output_path, progress_callback=None, motori=("offi
             raise
         except Exception as e:
             logger.warning("Conversione %s con %s non riuscita: %s", input_path, motore, e, exc_info=True)
+            if motore == "office" and _file_protetto(e):
+                raise PdfSuiteError(tr(_AVVISO_PASSWORD))      # gli altri programmi non potrebbero fare di più
             errori.append((motore, e))
             continue
         _avanza(progress_callback, 0.97, tr("Controllo del PDF..."))
@@ -713,7 +916,7 @@ def office_to_pdf(input_path, output_path, progress_callback=None, motori=("offi
     if errori:
         motore, e = errori[-1]
         if _file_protetto(e):
-            raise PdfSuiteError(tr("Il file è protetto da password: aprilo, togli la password e riprova."))
+            raise PdfSuiteError(tr(_AVVISO_PASSWORD))
         raise PdfSuiteError(tr("Non è stato possibile convertire il file.") + f"\n\n{e}")
     raise PdfSuiteError(tr("Per convertire i file {estensione} serve Microsoft Office o LibreOffice installato sul "
                            "computer. In alternativa salva il file come {moderno} e riprova.",
@@ -865,6 +1068,22 @@ def _esc(testo):
     return html.escape(str(testo), quote=True)
 
 
+def _correggi_emoji(doc):
+    """Le tabelle ToUnicode scritte da MuPDF hanno le emoji come <1f600> invece della coppia <d83dde00>:
+    si vedrebbero bene, ma copiandole o cercandole uscirebbe un altro carattere."""
+    def coppia(m):
+        n = int(m.group(1), 16) - 0x10000
+        return b"<%04x%04x>" % (0xD800 + (n >> 10), 0xDC00 + (n & 0x3FF))
+    for xref in range(1, doc.xref_length()):
+        tipo, valore = doc.xref_get_key(xref, "ToUnicode")
+        if tipo == "xref":
+            n = int(valore.split()[0])
+            tabella = doc.xref_stream(n)
+            nuova = re.sub(rb"<(1[0-9a-fA-F]{4})>", coppia, tabella)
+            if nuova != tabella:
+                doc.update_stream(n, nuova)
+
+
 def _scrivi_storia(html, css, archivio, pagina, margini, scala=1.0, progress_callback=None,
                    inizio=0.5, fine=0.95):
     """Impagina l'HTML su pagine 'pagina' (Rect in pt) con i margini (sx, su, dx, giù).
@@ -889,6 +1108,7 @@ def _scrivi_storia(html, css, archivio, pagina, margini, scala=1.0, progress_cal
         _avanza(progress_callback, min(fine, inizio + 0.01 * n), tr("Impaginazione: pagina {n}...", n=n))
     scrittore.close()
     temp = pymupdf.open("pdf", buf.getvalue())
+    _correggi_emoji(temp)
     finale = pymupdf.open()
     dest = pymupdf.Rect(margini[0], margini[1], pagina.width - margini[2] + 3, pagina.height - margini[3] + 3)
     for i in range(len(temp)):
@@ -1127,7 +1347,9 @@ def _xlsx_in_pdf(input_path, output_path, progress_callback=None):
     font_pc = FontDelComputer()
     finale = pymupdf.open()
     fogli = [ws for ws in wb.worksheets if ws.sheet_state == "visible"]
-    formule_senza_valore = False
+    if not input_path.lower().endswith(".csv") and _formule_senza_valore(input_path, {ws.title for ws in fogli}):
+        avvisi.append(tr("Alcune formule non hanno un risultato salvato e restano vuote: "
+                         "apri il file in Excel, salvalo e riprova."))
     for n, ws in enumerate(fogli):
         _avanza(progress_callback, 0.1 + 0.8 * n / max(1, len(fogli)),
                 tr("Foglio {n} di {tot}: {nome}...", n=n + 1, tot=len(fogli), nome=ws.title))
@@ -1147,11 +1369,35 @@ def _xlsx_in_pdf(input_path, output_path, progress_callback=None):
         parziale.close()
     if len(finale) == 0:
         raise PdfSuiteError(tr("Il file Excel non contiene celle da stampare."))
-    for ws in fogli:
-        pass
     finale.save(output_path, garbage=3, deflate=True)
     finale.close()
     return list(dict.fromkeys(avvisi))
+
+
+def _formule_senza_valore(percorso, nomi):
+    """True se nei fogli indicati c'è una formula di cui il file non contiene il risultato.
+    (Una formula che dà un testo vuoto il risultato ce l'ha: va distinta leggendo il file com'è.)"""
+    import zipfile
+    import openpyxl
+    from lxml import etree
+    try:
+        wb = openpyxl.load_workbook(percorso, read_only=True)
+        try:
+            parti = [ws._worksheet_path for ws in wb.worksheets if ws.title in nomi]
+        finally:
+            wb.close()
+        with zipfile.ZipFile(percorso) as z:
+            for parte in parti:
+                with z.open(parte.lstrip("/")) as f:
+                    for _, c in etree.iterparse(f, tag="{*}c"):
+                        if c.find("{*}f") is not None and c.find("{*}is") is None:
+                            v = c.find("{*}v")
+                            if v is None or (not v.text and c.get("t") != "str"):
+                                return True
+                        c.clear()
+    except Exception:
+        logger.warning("Controllo delle formule non riuscito", exc_info=True)
+    return False
 
 
 def _prima_pagina_xlsx(percorso):
@@ -1181,25 +1427,53 @@ def _prima_pagina_xlsx(percorso):
     raise PdfSuiteError(tr("Il file Excel non contiene celle da stampare."))
 
 
+def _testo_csv(percorso):
+    """Testo di un CSV: UTF-8 (o UTF-16 con la firma iniziale), altrimenti la codifica di Windows."""
+    with open(percorso, "rb") as f:
+        dati = f.read()
+    if dati[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return dati.decode("utf-16", errors="replace")
+    try:
+        return dati.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return dati.decode("cp1252", errors="replace")
+
+
 def _csv_in_cartella(percorso):
-    """Un file CSV come cartella di lavoro openpyxl (numeri riconosciuti)."""
+    """Un file CSV come cartella di lavoro openpyxl: numeri riconosciuti, date e testi come sono scritti,
+    colonne larghe quanto serve."""
     import csv
     import openpyxl
+    from openpyxl.styles import Alignment
+    from openpyxl.utils import get_column_letter
+    testo = _testo_csv(percorso)
+    try:
+        dialetto = csv.Sniffer().sniff(testo[:4096], delimiters=";,\t|")
+    except csv.Error:
+        dialetto = csv.excel
+    righe = list(csv.reader(io.StringIO(testo, newline=""), dialetto))
+    stile = stile_numeri(v for riga in righe for v in riga)
+    if stile is None and getattr(dialetto, "delimiter", ",") == ";":
+        stile = "it"                 # il punto e virgola si usa dove la virgola è dei decimali
     wb = openpyxl.Workbook()
     ws = wb.active
-    with open(percorso, newline="", encoding="utf-8-sig", errors="replace") as f:
-        campione = f.read(4096)
-        f.seek(0)
-        try:
-            dialetto = csv.Sniffer().sniff(campione, delimiters=";,\t|")
-        except csv.Error:
-            dialetto = csv.excel
-        for riga in csv.reader(f, dialetto):
-            valori = []
-            for v in riga:
-                numero, formato = valore_cella(v)
-                valori.append(numero if numero is not None else None)
-            ws.append(valori)
+    larghezze = {}
+    for r, riga in enumerate(righe, start=1):
+        for c, v in enumerate(riga, start=1):
+            cella = _scrivi_cella(ws, r, c, v, stile)
+            if cella is None:
+                continue
+            larghezze[c] = max(larghezze.get(c, 0), len(v.strip()))
+            if isinstance(cella.value, str) and len(cella.value) > 60:
+                cella.alignment = Alignment(wrap_text=True, vertical="top")
+    for c, larghezza in larghezze.items():
+        ws.column_dimensions[get_column_letter(c)].width = max(8.43, min(60, larghezza * 1.1 + 2))
+    # Tutte le colonne sulla larghezza della pagina, come fa il convertitore interno
+    ws.sheet_properties.pageSetUpPr = openpyxl.worksheet.properties.PageSetupProperties(fitToPage=True)
+    ws.page_setup.fitToHeight = 0
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    if sum(d.width for d in ws.column_dimensions.values()) > 105:
+        ws.page_setup.orientation = "landscape"
     return wb
 
 

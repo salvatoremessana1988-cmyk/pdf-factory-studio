@@ -19,11 +19,11 @@ def test_licenza_agpl():
 def test_licenze_terze_parti():
     testo = _leggi("THIRD_PARTY_LICENSES.txt")
     for nome in ("PyMuPDF", "Tesseract", "Tiedemann", "Thottingal", "CC BY 4.0", "SIL Open Font License",
-                 "python-pptx", "openpyxl"):
+                 "python-pptx", "openpyxl", "pillow-heif", "libheif", "x265"):
         assert nome in testo, nome
 
 
 def test_spec_includono_le_licenze():
-    for spec in ("pdf_factory_studio_v6.5.spec", "pdf_suite_mac.spec"):
+    for spec in ("pdf_factory_studio_v6.7.spec", "pdf_suite_mac.spec"):
         testo = _leggi(spec)
         assert "'LICENSE'" in testo and "'THIRD_PARTY_LICENSES.txt'" in testo, spec

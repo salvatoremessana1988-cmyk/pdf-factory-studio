@@ -233,6 +233,7 @@ class EditorPDF(ctk.CTkFrame):
         self.var_font = tk.StringVar(value="Arial")
         self.var_size = tk.StringVar(value="14")
         self.var_spessore = tk.StringVar(value="2")
+        self._misure_valide = {"size": "14", "spessore": "2"}     # ultimi valori buoni dei due campi
         self.var_opacita = tk.StringVar(value="100%")
         self.var_pagina = tk.StringVar(value="1")
         self.grassetto = self.corsivo = self.sottolineato = False
@@ -304,10 +305,11 @@ class EditorPDF(ctk.CTkFrame):
         for valore, testo, spiega in (
                 ("aggiungi", tr("＋  Aggiungi"), tr("Aggiungi testo, immagini, disegni e forme sopra il PDF")),
                 ("modifica", tr("✎  Modifica testo"), tr("Cambia le scritte già presenti nel PDF"))):
-            b = ctk.CTkButton(pillola, text=testo, height=34, width=10, corner_radius=17,
+            b = ctk.CTkButton(pillola, text=testo, height=32, width=10, corner_radius=16,
                               font=ctk.CTkFont(family=pop.FONT_TESTO, size=13, weight="bold"),
                               command=lambda v=valore: self.cambia_modalita(v))
-            b.pack(side="left", padx=3, pady=3)
+            # i due bottoni non devono coprire gli angoli tondi della cornice
+            b.pack(side="left", padx=(7, 3) if valore == "aggiungi" else (3, 7), pady=4)
             Suggerimento(b, spiega)
             self._btn_modalita[valore] = b
         self._separatore(riga)
@@ -348,7 +350,8 @@ class EditorPDF(ctk.CTkFrame):
                                   width=72, height=32, variable=self.var_size,
                                   command=lambda _: self._stile_cambiato(("size",)))
         cb_size.pack(side="left")
-        cb_size.bind("<Return>", lambda e: self._stile_cambiato(("size",)))
+        for evento in ("<Return>", "<FocusOut>"):
+            cb_size.bind(evento, lambda e: self._conferma_misure())
         self._separatore(riga)
 
         self.btn_b = self._icona(riga, "B", lambda: self._commuta("grassetto"), famiglia=pop.FONT_TESTO, size=16,
@@ -391,9 +394,12 @@ class EditorPDF(ctk.CTkFrame):
                         command=lambda _: self._stile_cambiato(("opacita",))).pack(side="left")
         ctk.CTkLabel(riga, text=tr("Spessore"), font=ctk.CTkFont(family=pop.FONT_TESTO, size=12),
                      text_color=COLOR_TEXT_MUTED).pack(side="left", padx=(12, 6))
-        ctk.CTkComboBox(riga, values=["1", "2", "3", "5", "8", "12", "20"], width=62, height=32,
-                        variable=self.var_spessore,
-                        command=lambda _: self._stile_cambiato(("spessore",))).pack(side="left")
+        cb_spessore = ctk.CTkComboBox(riga, values=["1", "2", "3", "5", "8", "12", "20"], width=62, height=32,
+                                      variable=self.var_spessore,
+                                      command=lambda _: self._stile_cambiato(("spessore",)))
+        cb_spessore.pack(side="left")
+        for evento in ("<Return>", "<FocusOut>"):
+            cb_spessore.bind(evento, lambda e: self._conferma_misure())
         self._separatore(riga)
         self._icona(riga, "🗑", self.elimina_selezionato, larghezza=40, size=17,
                     suggerimento=tr("Elimina l'elemento selezionato (Canc)")).pack(side="left")
@@ -433,6 +439,10 @@ class EditorPDF(ctk.CTkFrame):
         self.lbl_suggerimento.pack(padx=12, pady=4)
         self.banner.place(relx=0.5, y=8, anchor="n")
 
+        def adatta_banner(event):
+            spazio = int(event.width / ctk.ScalingTracker.get_widget_scaling(self)) - 60
+            self.lbl_suggerimento.configure(wraplength=max(200, min(640, spazio)))
+
         self._costruisci_barra_pagine(area)
 
         c = self.canvas
@@ -446,6 +456,7 @@ class EditorPDF(ctk.CTkFrame):
         c.bind("<Button-4>", lambda e: self._scorri(-1, e))
         c.bind("<Button-5>", lambda e: self._scorri(1, e))
         c.bind("<Configure>", lambda e: self.ridisegna() if self.zoom else None)
+        c.bind("<Configure>", adatta_banner, add="+")
 
         top = self.winfo_toplevel()
         self._tasti = []
@@ -599,23 +610,24 @@ class EditorPDF(ctk.CTkFrame):
         fine = min(da + 8, len(self.doc))
         for pno in range(da, fine):
             page = self.doc[pno]
-            scala = 112 / max(page.rect.width, 1)
+            # misure in pixel veri dello schermo: con lo zoom di Windows al 125% la cornice veniva tagliata a destra
+            dpi = ctk.ScalingTracker.get_widget_scaling(self)
+            scala = round(112 * dpi) / max(page.rect.width, 1)
             pix = page.get_pixmap(matrix=pymupdf.Matrix(scala, scala), alpha=False)
             img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-            ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(pix.width, pix.height))
+            foto = ImageTk.PhotoImage(img, master=self)
             cella = ctk.CTkFrame(self.frame_miniature, fg_color="transparent", corner_radius=0)
             cella.pack(pady=(10, 0))
-            cornice = ctk.CTkFrame(cella, fg_color=COLOR_SELEZIONE if pno == self.pagina else pop.INCHIOSTRO,
-                                   corner_radius=4)
+            cornice = tk.Frame(cella, bg=COLOR_SELEZIONE if pno == self.pagina else pop.INCHIOSTRO)
             cornice.pack()
-            lbl = ctk.CTkLabel(cornice, image=ctk_img, text="", cursor="hand2")
-            lbl.pack(padx=2, pady=2)
+            lbl = tk.Label(cornice, image=foto, bd=0, highlightthickness=0, cursor="hand2")
+            lbl.pack(padx=round(2 * dpi), pady=round(2 * dpi))
             num = ctk.CTkLabel(cella, text=str(pno + 1), font=ctk.CTkFont(family=pop.FONT_TESTO, size=12),
                                text_color=COLOR_TEXT_MUTED, height=20)
             num.pack()
             for w in (cella, cornice, lbl, num):
                 w.bind("<Button-1>", lambda e, p=pno: self.vai_a_pagina(p))
-            self._miniature.append((cornice, ctk_img))
+            self._miniature.append((cornice, foto))
             if pno == self.pagina:
                 self._miniatura_evidenziata = pno
         if fine < len(self.doc):
@@ -629,7 +641,7 @@ class EditorPDF(ctk.CTkFrame):
             return
         for i, colore in ((vecchia, pop.INCHIOSTRO), (self.pagina, COLOR_SELEZIONE)):
             if i is not None and 0 <= i < len(self._miniature):
-                self._miniature[i][0].configure(fg_color=colore)
+                self._miniature[i][0].configure(bg=colore)
         self._miniatura_evidenziata = self.pagina if self.pagina < len(self._miniature) else None
 
     def vai_a_pagina(self, pno):
@@ -890,7 +902,7 @@ class EditorPDF(ctk.CTkFrame):
     def _immagine_sorgente(self, percorso):
         if percorso not in self._cache_sorgenti:
             try:
-                img = ImageOps.exif_transpose(Image.open(percorso))
+                img = pdf_engine.a_8_bit(ImageOps.exif_transpose(Image.open(percorso)))
                 self._cache_sorgenti[percorso] = img.convert("RGBA")
             except Exception:
                 self._cache_sorgenti[percorso] = None
@@ -1054,6 +1066,30 @@ class EditorPDF(ctk.CTkFrame):
         if len(self._storia) > 100:
             self._storia.pop(0)
         self._futuro.clear()
+
+    def _storia_da(self, prima):
+        """Un passo di Annulla che riporta a 'prima', solo se da allora è cambiato qualcosa."""
+        if self.elementi != prima:
+            self._storia.append(prima)
+            if len(self._storia) > 100:
+                self._storia.pop(0)
+            self._futuro.clear()
+
+    def stato(self):
+        """Tutto quello che serve a un nuovo editor per continuare da qui (al cambio di lingua)."""
+        self._chiudi_editor_testo(ridisegna=False)
+        return {"elementi": copy.deepcopy(self.elementi), "storia": self._storia, "futuro": self._futuro,
+                "pagina": self.pagina, "modalita": self.modalita, "prossimo": next(self._contatore_id)}
+
+    def riprendi(self, stato):
+        self.elementi = stato["elementi"]
+        self._storia, self._futuro = stato["storia"], stato["futuro"]
+        self._contatore_id = itertools.count(stato["prossimo"])
+        self.pagina = min(stato["pagina"], len(self.doc) - 1)
+        self.var_pagina.set(str(self.pagina + 1))
+        if stato["modalita"] != self.modalita:
+            self._imposta_modalita(stato["modalita"])
+        self._aggiorna_lista()
 
     def annulla(self):
         self._chiudi_editor_testo(ridisegna=False)
@@ -1335,6 +1371,18 @@ class EditorPDF(ctk.CTkFrame):
         self._aggiorna_barra()
         self._stile_cambiato((attributo,))
 
+    def _conferma_misure(self):
+        """Applica la misura del testo e lo spessore scritti a mano. Un valore senza senso torna quello di prima."""
+        for campo, var, minimo, massimo in (("size", self.var_size, 4, 300), ("spessore", self.var_spessore, 0.5, 100)):
+            prima = self._misure_valide[campo]
+            if var.get() == prima:
+                continue
+            valore = f"{self._numero(var.get(), float(prima), minimo, massimo):g}"
+            var.set(valore)
+            self._misure_valide[campo] = valore
+            if float(valore) != float(prima):
+                self._stile_cambiato((campo,))
+
     @staticmethod
     def _numero(valore, predefinito, minimo=0.5, massimo=500):
         try:
@@ -1359,6 +1407,10 @@ class EditorPDF(ctk.CTkFrame):
 
     def _stile_cambiato(self, campi):
         """Applica lo stile scelto all'elemento selezionato (o al testo che si sta scrivendo)."""
+        for campo, var in (("size", self.var_size), ("spessore", self.var_spessore)):
+            if campo in campi and self._numero(var.get(), -1.0) >= 0:
+                self._misure_valide[campo] = var.get()      # valore scelto dall'elenco
+        self._conferma_misure()                             # e quello scritto a mano, se c'è
         stile = self._stile_corrente()
         if self._editor_testo is not None:
             el = self._elemento(self._editor_testo[1])
@@ -1425,13 +1477,14 @@ class EditorPDF(ctk.CTkFrame):
         if "spessore" in el:
             self.var_spessore.set(f"{float(el['spessore']):g}")
         self.var_opacita.set(f"{int(round(float(el.get('opacita', 1.0)) * 100))}%")
+        self._misure_valide = {"size": self.var_size.get(), "spessore": self.var_spessore.get()}
         self._aggiorna_barra()
 
     # ================================================================== IMMAGINI
     def _inserisci_immagine(self):
         percorso = filedialog.askopenfilename(
             parent=self.winfo_toplevel(), title=tr("Scegli un'immagine"),
-            filetypes=[(tr("Immagini"), "*.png *.jpg *.jpeg *.bmp *.webp *.gif")])
+            filetypes=[(tr("Immagini"), "*.png *.jpg *.jpeg *.bmp *.webp *.gif *.tif *.tiff *.heic *.heif")])
         if percorso:
             self.aggiungi_immagine(percorso)
 
@@ -1500,11 +1553,14 @@ class EditorPDF(ctk.CTkFrame):
         self.canvas.itemconfigure("editor_finestra", width=int(larghezza) + 2, height=int(altezza) + 2)
         self._disegna_selezione()
 
-    def _apri_editor_testo(self, el):
+    def _apri_editor_testo(self, el, prima=None):
+        """Si scrive nell'elemento. 'prima' sono gli elementi a cui torna Annulla: quelli di adesso,
+        oppure quelli di prima che il testo nuovo venisse aggiunto."""
         self._chiudi_editor_testo(ridisegna=False)
         el = self._elemento(el["id"])
         if el is None:
             return
+        self._prima_di_scrivere = copy.deepcopy(self.elementi) if prima is None else prima
         self.selezionato = el["id"]
         self._editor_testo = (None, el["id"])
         self.ridisegna()   # nasconde il testo disegnato: ora lo mostra il campo di scrittura
@@ -1546,13 +1602,15 @@ class EditorPDF(ctk.CTkFrame):
                 self.elementi.remove(el)
                 if self.selezionato == el_id:
                     self.selezionato = None
+            self._storia_da(self._prima_di_scrivere)
             self._notifica()
         if ridisegna:
             self.ridisegna()
 
     def _nuovo_testo(self, x, y, w=None, h=None):
+        self._chiudi_editor_testo(ridisegna=False)
         stile = self._stile_corrente()
-        self._salva_storia()
+        prima = copy.deepcopy(self.elementi)
         el = {"id": next(self._contatore_id), "tipo": "testo", "page": self.pagina, "x": x, "y": y, "testo": "",
               **{k: stile[k] for k in ("font", "size", "colore", "grassetto", "corsivo", "sottolineato",
                                        "allinea", "opacita")}}
@@ -1567,13 +1625,13 @@ class EditorPDF(ctk.CTkFrame):
         # Dopo aver scritto si torna alla "manina", così il testo si può subito spostare o ridimensionare
         self.strumento = "seleziona"
         self._aggiorna_barra()
-        self._apri_editor_testo(el)
+        self._apri_editor_testo(el, prima)
         return el
 
     def _nuovo_sostituisci(self, riga):
         """Trasforma una riga di testo del PDF in un elemento modificabile."""
         self._chiudi_editor_testo(ridisegna=False)
-        self._salva_storia()
+        prima = copy.deepcopy(self.elementi)
         size = float(riga["size"])
         el = {"id": next(self._contatore_id), "tipo": "sostituisci", "page": self.pagina,
               "orig_bbox": list(riga["bbox"]), "orig_base": riga["origine_y"], "orig_size": size,
@@ -1589,7 +1647,7 @@ class EditorPDF(ctk.CTkFrame):
         self._riga_sotto_mouse = None
         self._carica_stile_da(el)
         self._aggiorna_lista()
-        self._apri_editor_testo(el)
+        self._apri_editor_testo(el, prima)
         if not riga["esatto"]:
             self._aggiorna_suggerimento(
                 tr("⚠  Il font originale «{originale}» non è installato su questo computer: "
@@ -1653,6 +1711,7 @@ class EditorPDF(ctk.CTkFrame):
 
     def _mouse_premuto(self, event):
         self._trascina = None
+        self._conferma_misure()          # prima che il clic scelga un altro elemento
         x, y = self.a_punti(event)
         if self._editor_testo is not None and self._editor_testo[0] is not None:
             # Mentre si scrive: le maniglie ridimensionano, la cornice sposta, un clic fuori conferma
@@ -1826,7 +1885,7 @@ class EditorPDF(ctk.CTkFrame):
             elif scrivendo:
                 self._editor_testo[0].focus_set()
             return
-        else:
+        elif not scrivendo:            # mentre si scrive lo spostamento fa parte della stessa modifica
             self._storia.append(t["prima"])
             self._futuro.clear()
         self._notifica()

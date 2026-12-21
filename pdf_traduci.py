@@ -232,12 +232,18 @@ _PAROLE_TIPICHE = {
     "en": "the and of to is in that for with are this be on as by it from or have not was you we an",
     "it": "il la di che e è per non un una del della dei sono con gli le si da al nel anche come più",
     "fr": "le la les de des et est un une du que pour dans qui sur pas au avec ce il par sont",
+    # lingue che non si traducono: servono per accorgersene invece di scambiarle per una delle altre
+    "de": "der die das und ist nicht ein eine den dem des mit von zu auf für im sich sie wir werden bis durch",
+    "es": "el los las de y en que es un una por con para del se su al no lo como más está fue son",
+    "pt": "o os as de e em que é um uma por com para do da no na não se ao mais foi são dos",
 }
+NOMI_NON_DISPONIBILI = {"de": "tedesco", "es": "spagnolo", "pt": "portoghese"}
 _PAROLE_TIPICHE = {k: set(v.split()) for k, v in _PAROLE_TIPICHE.items()}
 
 
 def rileva_lingua(testi):
-    """Lingua del documento tra quelle disponibili: dalla scrittura (cinese) o dalle parole più comuni."""
+    """Lingua del documento, dalla scrittura (cinese) o dalle parole più comuni.
+    Può essere anche una di NOMI_NON_DISPONIBILI."""
     testo = " ".join(testi)[:200000]
     han = sum(1 for c in testo if "\u4e00" <= c <= "\u9fff")
     lettere = sum(1 for c in testo if c.isalpha()) or 1
@@ -282,6 +288,49 @@ def _unisci_frasi(frasi, lingua):
     return " ".join(frasi)
 
 
+# Email, siti e numeri con le migliaia: i modelli li rovinano ("info@emple.it", "1,234,56").
+# Si traduce la frase con un segnaposto (ZX1, ZX2...) e poi si rimettono.
+_RE_PROTETTI = re.compile(
+    r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"                                                # email
+    r"|(?:https?://|www\.)[^\s<>()\"«»，。；、]*[^\s<>()\"«»，。；、.,;:!?'’]"           # siti
+    r"|(?<![\w@.])(?:[a-zA-Z0-9-]+\.)+(?:it|com|org|net|eu|fr|cn|uk|de|es|ch|info|gov|edu|io)(?:/[^\s<>()\"«»]*[^\s<>()\"«».,;:!?])?(?![\w.-]*\w)"
+    r"|(?<![\w.,])\d{1,3}(?:([.,'’\u00a0\u202f])\d{3})(?:\1\d{3})*(?:[.,]\d+)?(?![\d]|[.,]\d)"  # 1.234,56
+    r"|(?<![\w.,])\d{1,3}(?: \d{3})+,\d+(?![\d]|[.,]\d)", re.UNICODE)                  # 1 234,56
+_SEPARATORI = {"it": (".", ","), "fr": ("\u00a0", ","), "en": (",", "."), "zh": (",", ".")}
+
+
+def _numero_tradotto(testo, da, a):
+    """Un numero con le migliaia scritto come si usa nella lingua di arrivo: 1.234,56 -> 1,234.56."""
+    mil_da, dec_da = _SEPARATORI[da]
+    m = re.fullmatch(r"(\d{1,3}(?:[%s]\d{3})+)(?:%s(\d+))?" % (" \u00a0\u202f." if da == "fr" else re.escape(mil_da),
+                                                              re.escape(dec_da)), testo)
+    if not m:
+        return testo             # scritto in un altro modo: si lascia com'è
+    mil, dec = _SEPARATORI[a]
+    return re.sub(r"\D", mil, m.group(1)) + (dec + m.group(2) if m.group(2) else "")
+
+
+def _proteggi(frase, da, a):
+    """(frase con i segnaposto, pezzi da rimettere al loro posto)."""
+    pezzi = []
+
+    def segnaposto(m):
+        pezzi.append(_numero_tradotto(m.group(0), da, a) if m.group(0)[0].isdigit() and "@" not in m.group(0)
+                     else m.group(0))
+        return f"ZX{len(pezzi)}"
+    if re.search(r"ZX\d", frase):
+        return frase, []
+    return _RE_PROTETTI.sub(segnaposto, frase), pezzi
+
+
+def _rimetti(tradotta, pezzi):
+    """La traduzione con i pezzi veri, o None se il modello ha perso o ripetuto un segnaposto."""
+    trovati = re.findall(r"ZX(\d+)", tradotta)
+    if sorted(map(int, trovati)) != list(range(1, len(pezzi) + 1)):
+        return None
+    return re.sub(r"ZX(\d+)", lambda m: pezzi[int(m.group(1)) - 1], tradotta)
+
+
 def traduci_testi(testi, da, a, progress_callback=None, inizio=0.0, fine=1.0):
     """Traduce una lista di testi. Restituisce {testo: traduzione}.
     I testi senza lettere non vengono tradotti."""
@@ -297,7 +346,10 @@ def traduci_testi(testi, da, a, progress_callback=None, inizio=0.0, fine=1.0):
     modelli = [_Modello.carica(x, y) for x, y in passaggi]
     # tutte le frasi di tutti i paragrafi, tradotte a gruppi
     divisi = [_frasi(segni[t][1]) for t in unici]
-    frasi = list(dict.fromkeys(f for gruppo in divisi for f in gruppo))
+    originali = list(dict.fromkeys(f for gruppo in divisi for f in gruppo))
+    protette = {f: _proteggi(f, da, a) for f in originali}
+    # una frase fatta solo di email, siti e numeri non ha niente da tradurre
+    frasi = list(dict.fromkeys(p for p, _ in protette.values() if _da_tradurre(re.sub(r"ZX\d+", "", p))))
     lavoro_totale = len(frasi) * len(modelli) or 1
     fatto = 0
     gruppo = 24
@@ -310,7 +362,21 @@ def traduci_testi(testi, da, a, progress_callback=None, inizio=0.0, fine=1.0):
             tradotte += modello.traduci(correnti[i:i + gruppo])
             fatto += len(correnti[i:i + gruppo])
         correnti = tradotte
-    mappa = dict(zip(frasi, correnti))
+    tradotte = dict(zip(frasi, correnti))
+    mappa = {}
+    for f in originali:
+        protetta, pezzi = protette[f]
+        mappa[f] = _rimetti(tradotte.get(protetta, protetta), pezzi) if pezzi else tradotte.get(protetta, protetta)
+        if mappa[f] is None:
+            # segnaposto perso (raro): si traduce quello che sta intorno, un pezzo alla volta
+            parti = re.split(r"ZX(\d+)", protetta)
+            for i in range(0, len(parti), 2):
+                if _da_tradurre(parti[i]):
+                    testo = [parti[i].strip()]
+                    for modello in modelli:
+                        testo = modello.traduci(testo)
+                    parti[i] = (" " if parti[i][0].isspace() else "") + testo[0] + (" " if parti[i][-1].isspace() else "")
+            mappa[f] = "".join(x if i % 2 == 0 else pezzi[int(x) - 1] for i, x in enumerate(parti))
     _avanza(progress_callback, fine, tr("Traduzione del testo: {p}%...", p=100))
     risultato = {}
     for t, gruppo_frasi in zip(unici, divisi):
@@ -680,7 +746,7 @@ def translate_pdf(input_path, output_path, da=LT.AUTOMATICA, a="it", layout="man
                     tr("Lettura del testo: pagina {n} di {tot}...", n=i + 1, tot=totale))
             if page.rotation:
                 # si lavora sulla pagina senza rotazione: coordinate del testo e della scrittura coincidono
-                page.remove_rotation()
+                pdf_engine._raddrizza_pagina(page)
             scansione = pdf_engine._pagina_scansionata(page)
             if pdf_engine._pagina_ha_testo(page, scansione) or not scansione:
                 pagine.append((_paragrafi_della_pagina(page), False))
@@ -702,6 +768,10 @@ def translate_pdf(input_path, output_path, da=LT.AUTOMATICA, a="it", layout="man
 
         # 2. Lingua del documento e modelli
         origine = rileva_lingua(testi) if da == LT.AUTOMATICA else da
+        if origine in NOMI_NON_DISPONIBILI:
+            raise PdfSuiteError(tr("Il documento sembra scritto in {lingua}, che non è tra le lingue disponibili.\n"
+                                   "Se non è così, scegli tu la lingua del documento e riprova.",
+                                   lingua=tr(NOMI_NON_DISPONIBILI[origine])))
         esito["rilevata"] = origine
         if origine == a:
             raise PdfSuiteError(tr("Il documento è già in {lingua}: scegli un'altra lingua di traduzione.",
